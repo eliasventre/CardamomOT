@@ -1,43 +1,43 @@
 classifier,version,cell_type,share,recall,n_cells
 ,observed,Epithelial,0.13670792536486237,,740
 random forest,data (cross-validated),Epithelial,0.11527803436172178,0.6648648648648648,740
-random forest,data permuted within modes,Epithelial,0.11287640864585258,0.46756756756756757,740
-random forest,model draws,Epithelial,0.11527803436172178,0.40405405405405403,740
+random forest,data permuted within modes,Epithelial,0.11601699612045077,0.4486486486486487,740
+random forest,model draws,Epithelial,0.12617772030297433,0.40405405405405403,740
 logistic regression,data (cross-validated),Epithelial,0.11841862183631997,0.6743243243243243,740
-logistic regression,data permuted within modes,Epithelial,0.13523000184740439,0.4851351351351351,740
-logistic regression,model draws,Epithelial,0.1535193053759468,0.42702702702702705,740
+logistic regression,data permuted within modes,Epithelial,0.1380011084426381,0.47702702702702704,740
+logistic regression,model draws,Epithelial,0.15906151856641418,0.42567567567567566,740
 ,observed,MEF,0.21854794014409754,,1183
 random forest,data (cross-validated),MEF,0.24053205246628487,0.760777683854607,1183
-random forest,data permuted within modes,MEF,0.2179937188250508,0.6255283178360102,1183
-random forest,model draws,MEF,0.22630703861075188,0.6297548605240912,1183
+random forest,data permuted within modes,MEF,0.22150378717901348,0.6187658495350803,1183
+random forest,model draws,MEF,0.24718270829484573,0.6534234995773457,1183
 logistic regression,data (cross-validated),MEF,0.2224274893774247,0.724429416737109,1183
-logistic regression,data permuted within modes,MEF,0.21836319970441528,0.6263736263736264,1183
-logistic regression,model draws,MEF,0.2104193607980787,0.5900253592561285,1183
+logistic regression,data permuted within modes,MEF,0.2287086643266211,0.6246830092983939,1183
+logistic regression,model draws,MEF,0.22963236652503233,0.5900253592561285,1183
 ,observed,Neural,0.2872713837058932,,1555
 random forest,data (cross-validated),Neural,0.34731202660262334,0.7697749196141479,1555
-random forest,data permuted within modes,Neural,0.4005172732311103,0.732475884244373,1555
-random forest,model draws,Neural,0.4108627378533161,0.7183279742765273,1555
+random forest,data permuted within modes,Neural,0.39700720487714763,0.7093247588424437,1555
+random forest,model draws,Neural,0.38130426750415664,0.6437299035369775,1555
 logistic regression,data (cross-validated),Neural,0.33881396637724,0.7614147909967846,1555
-logistic regression,data permuted within modes,Neural,0.36818769628671716,0.6842443729903537,1555
-logistic regression,model draws,Neural,0.36892665804544617,0.6591639871382636,1555
+logistic regression,data permuted within modes,Neural,0.36541658969148344,0.6868167202572347,1555
+logistic regression,model draws,Neural,0.350083133197857,0.6109324758842444,1555
 ,observed,Stromal,0.14372806207278774,,778
 random forest,data (cross-validated),Stromal,0.10197672270460004,0.41259640102827766,778
-random forest,data permuted within modes,Stromal,0.09033807500461852,0.34190231362467866,778
-random forest,model draws,Stromal,0.08257897653796416,0.2776349614395887,778
+random forest,data permuted within modes,Stromal,0.08941437280620727,0.34190231362467866,778
+random forest,model draws,Stromal,0.07851468686495473,0.27249357326478146,778
 logistic regression,data (cross-validated),Stromal,0.11380011084426381,0.442159383033419,778
-logistic regression,data permuted within modes,Stromal,0.08608904489192684,0.3213367609254499,778
-logistic regression,model draws,Stromal,0.08479586181415112,0.2493573264781491,778
+logistic regression,data permuted within modes,Stromal,0.07555883983003879,0.2609254498714653,778
+logistic regression,model draws,Stromal,0.077960465545908,0.2262210796915167,778
 ,observed,Trophoblast,0.05505265102530944,,298
 random forest,data (cross-validated),Trophoblast,0.03066691298725291,0.37583892617449666,298
-random forest,data permuted within modes,Trophoblast,0.010345464622205801,0.09060402684563758,298
-random forest,model draws,Trophoblast,0.006096434509514133,0.050335570469798654,298
+random forest,data permuted within modes,Trophoblast,0.009975983742841308,0.09060402684563758,298
+random forest,model draws,Trophoblast,0.008498060225383337,0.040268456375838924,298
 logistic regression,data (cross-validated),Trophoblast,0.04821725475706632,0.5201342281879194,298
-logistic regression,data permuted within modes,Trophoblast,0.031036393866617402,0.24496644295302014,298
-logistic regression,model draws,Trophoblast,0.03011269166820617,0.174496644295302,298
+logistic regression,data permuted within modes,Trophoblast,0.029927951228523923,0.1912751677852349,298
+logistic regression,model draws,Trophoblast,0.029188989469794938,0.12416107382550336,298
 ,observed,iPSC,0.1586920376870497,,859
 random forest,data (cross-validated),iPSC,0.16423425087751709,0.9452852153667055,859
-random forest,data permuted within modes,iPSC,0.167929059671162,0.9313154831199069,859
-random forest,model draws,iPSC,0.15887677812673195,0.8672875436554133,859
+random forest,data permuted within modes,iPSC,0.16608165527433955,0.8812572759022119,859
+random forest,model draws,iPSC,0.1583225568076852,0.7927823050058207,859
 logistic regression,data (cross-validated),iPSC,0.1583225568076852,0.919674039580908,859
-logistic regression,data permuted within modes,iPSC,0.1610936634029189,0.8766006984866124,859
-logistic regression,model draws,iPSC,0.15222612229817106,0.8277066356228172,859
+logistic regression,data permuted within modes,iPSC,0.16238684648069462,0.8358556461001164,859
+logistic regression,model draws,iPSC,0.15407352669499352,0.7753201396973225,859
