@@ -16,8 +16,16 @@ Required input files:
     - cardamomOT/data_prot_simul.npy: simulated protein abundance
     - cardamomOT/simulation_times.npy: timepoints used for simulation
 
+Multiome (cardamomOT/chromatin_mixture.npz): the kon of the network modes of the genes with regions are gated by the
+chromatin network at the proteins of the states, and the fragments of the regions of the model are written for every
+stage (CardamomOT.multiome.fragments): real fragments of the cell behind each state (traj), levels of the final joint
+basins (beta, cardamomOT/chrom_levels_final.npy), the chromatin network (theta) and the simulation
+(data_chrom_simul.npy), drawn at the capture set by capture_depth_for_representation.
+
 Output files:
     - cardamomOT/adata_*_stim*.h5ad: generated AnnData objects for visualization
+    - cardamomOT/adata_atac_{traj,beta,theta,sim}_stim*.h5ad (multiome): fragments of the regions of the model,
+      obs['capture_factor'] the capture factor of each draw
     - Check/sim_vs_data/ directory: distribution comparison plots
 """
 
@@ -29,6 +37,10 @@ from CardamomOT import NetworkModel, plot_data_umap_altogether, plot_data_distri
 from CardamomOT.inference.integration import nb_cell_parameters
 from CardamomOT.inference.depth_model import nb_numpy_params
 from CardamomOT.inference.depth import state_depth, simulation_depth
+from CardamomOT.inference.seeding import common_uniforms, common_nb
+from CardamomOT.multiome.fragments import (run_fragments, states_levels, network_open, gated_kon, state_capture,
+                                           simulation_levels, simulation_atac, STREAM_BETA, STREAM_THETA,
+                                           STREAM_THETA_C)
 import scipy.sparse
 import os
 
@@ -179,14 +191,37 @@ def main(argv):
         print("[check_sim_to_data] data_sim built from the explicit mRNA simulation (no NB sampling)")
     else:
         # Standard mode: sample counts from the NB burst model
+        # Same uniforms as the KO/OV draws (check_KOV_to_sim): common random numbers
         n_nb, p_nb = nb_numpy_params(k1_sim * vect_kon_sim, c_sim, s_sim, model.depth_model)
-        data_sim[1:, :] = np.random.negative_binomial(n_nb[:, ns:].T, p_nb[:, ns:].T)
+        u = common_uniforms(model._simulation_seed(), n_nb[:, ns:].shape, 14)
+        data_sim[1:, :] = common_nb(n_nb[:, ns:], p_nb[:, ns:], u).T
 
+    seed = model._simulation_seed()
     n_nb, p_nb = nb_numpy_params(k1_tr * vect_kon_beta, c_tr, s_tr, model.depth_model)
-    data_beta[1:, :] = np.random.negative_binomial(n_nb[:, ns:].T, p_nb[:, ns:].T)
+    data_beta[1:, :] = common_nb(n_nb[:, ns:], p_nb[:, ns:], common_uniforms(seed, n_nb[:, ns:].shape, 15)).T
+
+    # Multiome: chromatin of the states. Mixture (beta): levels of the final joint basins of their real cells; network
+    # modes (theta): the chromatin network at their proteins (stationary open probability, drawn), the basin levels for
+    # the regions it does not fit, and the kon of the genes with regions gated by it (gated regression)
+    fr = run_fragments(p, list(adata.var_names), model)
+    lv_beta = lv_theta = None
+    if fr is not None and real_idx is not None:
+        lv_path = os.path.join(p, 'cardamomOT', 'chrom_levels_final.npy')
+        if not os.path.exists(lv_path):
+            print("[check_sim_to_data] Warning: chrom_levels_final.npy missing (rerun infer_network_structure): "
+                  "no fragments of the mixture and network stages")
+        else:
+            lv_beta = states_levels(np.load(lv_path), real_idx, times_data)
+            p_open = network_open(os.path.join(p, 'cardamomOT'), np.load(os.path.join(p, 'cardamomOT', 'data_prot.npy')))
+            lv_theta = lv_beta
+            if p_open is not None:
+                u_c = common_uniforms(seed, lv_beta.shape, STREAM_THETA_C)
+                lv_theta = np.where(np.isfinite(p_open), (u_c < np.nan_to_num(p_open)).astype(float), lv_beta)
+            genes_c = fr.genes_with_regions
+            vect_kon_theta = gated_kon(vect_kon_theta, fr.gates(lv_theta, G), genes_c, mixture_parameters, samples_traj)
 
     n_nb, p_nb = nb_numpy_params(k1_tr * vect_kon_theta, c_tr, s_tr, model.depth_model)
-    data_netw_theta[1:, :] = np.random.negative_binomial(n_nb[:, ns:].T, p_nb[:, ns:].T)
+    data_netw_theta[1:, :] = common_nb(n_nb[:, ns:], p_nb[:, ns:], common_uniforms(seed, n_nb[:, ns:].shape, 16)).T
 
     # Depth each model draw was taken at (obs['depth_factor']): the report divides data and draws by it
     # (cell_depth_for_representation), the explicit mRNA simulation being at the reference depth
@@ -276,10 +311,51 @@ def main(argv):
         adata_prot_simul.var = adata.var.copy()
         adata_prot_simul.obs['time'] = times_simulation
         adata_prot_simul.write(os.path.join(cardamom_dir, f'adata_prot_simul_stim{model.stimulus}_prior{model.prior_network_pen}.h5ad'))
-        
+
         print(f"[check_sim_to_data] Successfully saved comparison datasets to {cardamom_dir}")
     except Exception as e:
         print(f"[check_sim_to_data] Error saving datasets: {e}")
+
+    # Multiome: fragments of the chromatin modules for every stage (adata_atac_<stage>_<tag>.h5ad, rows as the RNA
+    # files, readouts of the member peaks): real fragments of the cell behind each state, mixture, network modes and
+    # simulation
+    if fr is not None:
+        try:
+            Y_cells, q_cells = fr.cells(adata.obs_names, adata.obs)
+            obs_states = dict(time=times_data, observed=traj_valid)
+            if sample_names is not None and samples_traj is not None:
+                obs_states['dataset_id'] = np.asarray(sample_names)[np.minimum(samples_traj, len(sample_names) - 1)]
+            q_states = state_capture(q_cells, np.full(len(times_data), -1) if real_idx is None else real_idx, fr.q_ref)
+            written = []
+            if real_idx is not None and len(real_idx) == len(times_data):
+                ok = real_idx >= 0
+                Y_ref = np.zeros((len(real_idx), fr.n_members), dtype=np.int32)
+                Y_ref[ok] = Y_cells[real_idx[ok]]
+                if not ok.all() and lv_beta is not None:  # states without real cell: drawn from their levels
+                    Y_ref[~ok] = fr.draw(lv_beta, q_states, seed, STREAM_BETA)[0][~ok]
+                A = fr.adata(Y_ref, dict(obs_states, real_idx=real_idx), q_states / fr.q_ref)  # data: raw, own factor
+                A.write(os.path.join(cardamom_dir, f'adata_atac_traj_{tag}.h5ad'))
+                written.append('traj')
+            for name, lv, key in (('beta', lv_beta, STREAM_BETA), ('theta', lv_theta, STREAM_THETA)):
+                if lv is not None:
+                    Y, f = fr.draw(lv, q_states, seed, key)
+                    fr.adata(Y, obs_states, f).write(os.path.join(cardamom_dir, f'adata_atac_{name}_{tag}.h5ad'))
+                    written.append(name)
+            lv_sim = simulation_levels(cardamom_dir, fr.n_regions)
+            if lv_sim is not None and len(lv_sim) == len(times_simulation):
+                obs_sim = dict(time=times_simulation)
+                idx_sim = _sim_sample_idx(samples_traj, times_simulation)
+                if sample_names is not None and idx_sim is not None:
+                    obs_sim['dataset_id'] = np.asarray(sample_names)[np.minimum(idx_sim, len(sample_names) - 1)]
+                simulation_atac(fr, lv_sim, q_states, times_data, times_simulation, obs_sim, seed).write(
+                    os.path.join(cardamom_dir, f'adata_atac_sim_{tag}.h5ad'))
+                written.append('sim')
+            print(f"[check_sim_to_data] Fragments of the {fr.n_regions} chromatin modules of the model (readouts of "
+                  f"their {fr.n_members} member peaks): "
+                  + ', '.join(f'adata_atac_{w}_{tag}.h5ad' for w in written)
+                  + f" (capture_depth_for_representation = {fr.rep})")
+        except Exception as e:
+            print(f"[check_sim_to_data] Error saving the fragments: {e!r}")
 
     if plot_in_script:
         print("[check_sim_to_data] Generating distribution comparison plots...")

@@ -3,7 +3,7 @@ Interactive pipeline runner for CardamomOT.
 
 Runs the pipeline steps chosen interactively (preselected from the parameters of the project:
 select_genes, build_prior_network, estimate_proliferation_rates, run_test, simulate_perturbations),
-asking once for the hard-to-calibrate options (stimulus, prior, mean_forcing, force_basins,
+asking once for the hard-to-calibrate options (stimulus, prior, force_basins,
 temporal_basins; empty = workbook value or default). Each step receives -i and the options it uses.
 """
 
@@ -35,6 +35,13 @@ PIPELINE_STEPS = [
                         "association with the birth rate (uns['depth_growth'])",
     },
     {
+        "id": "estimate_atac_capture",
+        "name": "ATAC capture (multiome)",
+        "script": "estimate_atac_capture.py",
+        "description": "Capture of the ATAC data of each cell from reference peaks always open "
+                        "(obs['atac_capture'] of Data/atac.h5ad)",
+    },
+    {
         "id": "split_dataset",
         "name": "Train/test split",
         "script": "split_dataset.py",
@@ -54,10 +61,18 @@ PIPELINE_STEPS = [
         "description": "Select the genes on the train cells, write data_full/train/test",
     },
     {
+        "id": "select_regions",
+        "name": "Region selection (multiome)",
+        "script": "select_regions.py",
+        "description": "Peaks of the selected genes whose accessibility varies across the groups of cells "
+                        "(cardamomOT/region_selection.csv)",
+    },
+    {
         "id": "build_reference_network",
-        "name": "Network constraint (optional)",
+        "name": "Network constraints (optional; always with multiome)",
         "script": "build_reference_network.py",
-        "description": "Build prior knowledge network from biological databases",
+        "description": "Literature prior of the GRN (ref_network.csv); multiome: prior of the chromatin network "
+                        "from the TF-region links (ref_network_chrom.csv)",
     },
     {
         "id": "get_degradation_rates",

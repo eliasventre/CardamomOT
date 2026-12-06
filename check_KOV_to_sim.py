@@ -15,10 +15,15 @@ Required input files:
     - the perturbation_simulation sheet: perturbations
     - cardamomOT/data_prot_simul_KO_*.npy: simulated proteins for each perturbation
     - cardamomOT/data_kon_simul_KO_*.npy: simulated bursting for each perturbation
+Optional:
+    - cardamomOT/data_mrna_simul_KO_*.npy (simulation_mrnas_direct): explicit mRNA counts, used as for the WT
+    - cardamomOT/data_chrom_simul_KO_*.npy (multiome): chromatin of the simulation, per allele
 
 Output files:
     - cardamomOT/adata_sim_KO_*.h5ad: AnnData objects for each perturbation
     - cardamomOT/adata_prot_simul_KO_*.h5ad: Protein trajectories for each perturbation
+    - cardamomOT/adata_atac_sim_KO_*.h5ad (multiome): fragments of the regions of the model, with the uniforms of the
+      WT simulation (common random numbers)
 """
 import re
 import numpy as np
@@ -30,6 +35,8 @@ from CardamomOT.inputs import input_dir
 from CardamomOT.inference.integration import nb_cell_parameters
 from CardamomOT.inference.depth_model import nb_numpy_params
 from CardamomOT.inference.depth import simulation_depth
+from CardamomOT.inference.seeding import common_uniforms, common_nb
+from CardamomOT.multiome.fragments import run_fragments, state_capture, simulation_levels, simulation_atac
 import scipy.sparse
 import os
 from CardamomOT.inputs import depth_factor_used
@@ -142,6 +149,7 @@ def main(argv):
     ns = mixture_parameters.shape[-1] - G
     # NB parameters of each simulated cell: its sample's mixture if per-sample (identical otherwise)
     k1_sim, c_sim = nb_cell_parameters(mixture_parameters, _sim_sample_idx(samples_traj, times_simulation))
+    k1_sim = k1_sim + 1e-6  # as the WT draws of check_sim_to_data
     # Depth factors: each simulated cell drawn at the depth of the real cell it mimics (depth_model)
     depth_cells = (adata.obs['depth_factor'].values.astype(float)
                    if (depth_factor_used(p) and 'depth_factor' in adata.obs) else None)
@@ -154,6 +162,15 @@ def main(argv):
     model = NetworkModel(G)
     configure(model, opts)  # workbook, then the command-line options
     print(f"[check_KOV_to_sim] stimulus={model.stimulus}, prior_network_pen={model.prior_network_pen}")
+
+    # Multiome: fragments of the regions of the model, each simulated cell at the capture of the state it starts from
+    # and with the uniforms of the WT simulation (check_sim_to_data): common random numbers
+    fr = run_fragments(p, list(adata.var_names), model)
+    if fr is not None:
+        _, q_cells = fr.cells(adata.obs_names, adata.obs)
+        times_states = np.load(times_path)
+        q_states = (state_capture(q_cells, np.load(idx_path), fr.q_ref) if os.path.exists(idx_path)
+                    else np.full(len(times_states), fr.q_ref))
 
     # Create AnnData objects for each perturbation combination
     print(f"[check_KOV_to_sim] Creating AnnData objects for {len(combos)} KO/OV combinations")
@@ -174,7 +191,7 @@ def main(argv):
             continue
 
         try:
-            vect_kon_sim = np.load(file_prefix)
+            vect_kon_sim = np.load(file_prefix) + 1e-6  # as the WT draws of check_sim_to_data
             print(f"[check_KOV_to_sim] Loaded simulation data for {label}")
         except Exception as e:
             print(f"[check_KOV_to_sim] Error loading simulation data for {label}: {e}")
@@ -183,9 +200,15 @@ def main(argv):
         data_sim = np.zeros((G+1, np.size(vect_kon_sim, 0)))
         data_sim[0, :] = times_simulation[:]
 
-        # Negative binomial noise
+        # Negative binomial noise, same uniforms as the WT draws (check_sim_to_data): common random numbers
         n_nb, p_nb = nb_numpy_params(k1_sim * vect_kon_sim, c_sim, s_sim, model.depth_model)
-        data_sim[1:, :] = np.random.negative_binomial(n_nb[:, ns:].T, p_nb[:, ns:].T)
+        u = common_uniforms(model._simulation_seed(), n_nb[:, ns:].shape, 14)
+        data_sim[1:, :] = common_nb(n_nb[:, ns:], p_nb[:, ns:], u).T
+        # Explicit mRNA simulation (simulation_mrnas_direct): its counts, at the reference depth, as the WT
+        mrna_path = os.path.join(p, 'cardamomOT', f'data_mrna_simul_{label}.npy')
+        explicit = bool(model.simulation_mrnas_direct) and os.path.exists(mrna_path)
+        if explicit:
+            data_sim[1:, :] = np.load(mrna_path)[:, ns:].T
 
         # Create AnnData object for simulated RNA
         adata_sim = ad.AnnData(X=data_sim[1:, ].T)
@@ -196,7 +219,7 @@ def main(argv):
             adata_sim.obs['dataset_id'] = _names[np.minimum(_idx.astype(int), len(_names) - 1)]
         if np.ndim(s_sim):
             # Depth of the draw: the report divides data and draws by it (cell_depth_for_representation)
-            adata_sim.obs['depth_factor'] = np.ravel(s_sim)
+            adata_sim.obs['depth_factor'] = np.ones(adata_sim.n_obs) if explicit else np.ravel(s_sim)
         from CardamomOT.condition_genes import mask_stage
         adata_sim.var = adata.var.copy()
         mask_stage(adata_sim, adata)  # genes outside each sample's condition (select_genes_per_condition): 0
@@ -216,6 +239,19 @@ def main(argv):
         except Exception as e:
             print(f"[check_KOV_to_sim] Error saving simulated RNA data: {e}")
             continue
+
+        # Fragments of the regions of the model (multiome)
+        lv = None if fr is None else simulation_levels(os.path.join(p, 'cardamomOT'), fr.n_regions, label)
+        if lv is not None and len(lv) == len(times_simulation):
+            try:
+                obs_a = {k: adata_sim.obs[k].to_numpy() for k in ('time', 'dataset_id', 'combo_label')
+                         if k in adata_sim.obs}
+                atac_path = os.path.join(p, f'cardamomOT/adata_atac_sim_{label}_stim{model.stimulus}_prior{model.prior_network_pen}.h5ad')
+                simulation_atac(fr, lv, q_states, times_states, times_simulation, obs_a,
+                                model._simulation_seed()).write(atac_path)
+                print(f"[check_KOV_to_sim] Saved simulated fragments: {os.path.basename(atac_path)}")
+            except Exception as e:
+                print(f"[check_KOV_to_sim] Error saving the simulated fragments of {label}: {e!r}")
 
         # Load and save simulated protein data
         if os.path.exists(prot_prefix):

@@ -14,6 +14,7 @@ os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 
 import copy
+from time import perf_counter
 import warnings
 from functools import partial
 import numpy as np
@@ -21,29 +22,31 @@ import ot
 import seaborn as sns
 import multiprocessing as mp
 from joblib import Parallel, delayed
+from threadpoolctl import threadpool_limits
 from sklearn.cluster import MiniBatchKMeans
 from scipy.spatial.distance import cdist
 from scipy.special import logsumexp
 from ..config import resolve_cell_type_obs, CELL_TYPE_OBS_KEYS
-from ..inference.trajectory import ks_of, s1_of, s1_rows, inter_of, birth_alpha, prot_bridge, prot_bridge_end
-from ..inference.mixture import (_compute_nu_with_temporal_constraint, fit_grid_mixture, grid_weights_fixed, high_mode_bound,
-                                 mixture_criterion, transit_groups, central_starts)
+from ..inference.trajectory import (ks_of, s1_of, s1_rows, inter_of, birth_alpha, prot_bridge, prot_bridge_end)
+from ..inference.mixture import (fit_grid_mixture, grid_weights_fixed, high_mode_bound, initial_modes, initialisation_cells,
+                                 mixture_criterion, single_mode, transit_groups, central_starts)
 from ..inference.network import (cost_any, cost_code, cost_curvature, cost_gene_weights, null_deviance, dist_term,
-                                 _dist_loss_grad, learn_mixed_variances, ordinal_targets, ordinal_cost_w, lik_cost_any,
-                                 onehot_levels, lik_null_deviance)
-from ..inference.trajectory import kon_switch_fraction
+                                 _dist_loss_grad, learn_mixed_variances, ordinal_targets, ordinal_cost_w,
+                                 gated_targets, GATE_MIN)
 from ..inference.sigma import (SPEC_PHI, SPEC_LINK, PHI_IDENTITY, LINK_LOGISTIC, LINK_NAMES, phi_code, link_code,
                                default_spec, is_herbach, herbach_code, START_M, PHI_HERBACH,
-                               edge_thresholds, reset_edge_thresholds)
+                               edge_thresholds, reset_edge_thresholds, chrom_spec, chrom_features,
+                               SPEC_KAPPA, SPEC_PBAR, SPEC_THRESH)
+from ..inference.trajectory import fm_fraction, prot_chrom_override, chrom_gates_rows, SCALINGS, _term_scale
 from ..inference.simulations import simulate_next_mrna_pdmp, ChromatinModel, chrom_gate, chrom_values, Simulation
 from ..inference import (inference_network_multi, active_regulators, PathProt, signed_floor, sigmoid_amplitudes,
                         sigmoid_target,
                         minimal_repetition_choice, find_next_prot, find_next_prot_dilution, my_otdistance, count_errors,
                         kon_ref_vector, inference_alpha, inference_alpha_1thread,
-                        NegativeBinomialMixtureEM, predict_resp,
+                        predict_resp,
                         simulate_next_prot_ode, simulate_next_prot_pdmp,
                         train_proliferation_mlp, quadrature,
-                        seed_everything, seeded_call, task_seed,
+                        seed_everything, seeded_call, task_seed, common_uniforms, common_nb, common_poisson,
                         stratified_order, grouped_partition)
 from ..inference.depth_model import set_depth_model
 
@@ -52,12 +55,33 @@ EPS=1e-16
 
 # Parameters that moved: a value for all samples would claim an information that is not known for all
 # Former names of parameters (workbooks written before the renaming are still read)
-RENAMED_PARAMETERS = {'max_iter_kinetics': 'max_iter_softEM', 'cell_depth_for_embeddings': 'cell_depth_for_representation',
+RENAMED_PARAMETERS = {'cell_depth_for_embeddings': 'cell_depth_for_representation',
                       'simulate_full_with_harissa': 'simulation_mrnas_direct',
                       'condition_kinetics': 'degradation_rates_per_condition',
                       'grid_levels': 'max_grid_levels', 'network_bic_pruning': 'network_bic_pruning_end'}
 
 REMOVED_PARAMETERS = {
+    'fit_network_balance': 'the network fit is the maximum likelihood, without reweighting of the extreme modes',
+    'n_chromatin_genes': 'select_genes selects on the RNA only (multiome: select_regions chooses the peaks of the selected genes)',
+    'link_evidence_weight': 'select_genes selects on the RNA only (multiome: the links set the peaks of the genes and the chromatin prior)',
+    'mrna_bridge': 'renamed inference_mrnas_direct (proteins from the linear mRNA bridges; the shrunk-mRNA forcing is removed)',
+    'sde_unitary_for_protonly': 'always: with inference_mrnas_direct, the ODE and the protein-only PDMP are refined on the unitary proteins with the network refitted on them (no rescaled proteins)',
+    'chrom_rna_gate': 'the lag of the mRNA behind the chromatin goes through the transitions of the joint mixture (transit_destination_targets)',
+    'chrom_bic_change_rate': 'no segments of change in the chromatin fits: the EBIC path follows the order of the first fit, from no regulator when the basal is the anchor',
+    'network_bic_time': 'the EBIC path follows the order of the first fit (no segments of change: too dependent on their threshold)',
+    'network_bic_memory_anchor': 'the anchor of the refits is the self-regulation when the first fit keeps it, else the basals',
+    'network_bic_change_rate': 'no segments of change in the network fits',
+    'network_bic_anchor_floor': 'no memory-like anchor: the anchor is the self-regulation, else the basals',
+    'network_bic_debias_ridge': 'c_e and c_h are always computed with the ridge, as the refits they bound',
+    'network_counterfactual_autoregulation': 'the network fits read the proteins of the trajectories, as the simulations',
+    'chrom_counterfactual_autoregulation': 'the chromatin fits read the proteins of the trajectories, as the simulations',
+    'network_bic_anchor_share': 'no ceiling on the share within the segments: the anchor is the edge of smallest share above network_bic_anchor_floor, held at its debiased value',
+    'network_anchor': 'the anchor of the refits is the self-regulation when the first fit keeps it, else the basal (GRN and chromatin); the refit ordering the EBIC path has none',
+    'network_gauge': 'the scale of the refits is held by the anchor (self-regulation, else basal)',
+    'mixture_transit_selection': 'the transitions are always there (mixture_transit_nodes), free in the criteria',
+    'mixture_transit_profile': 'the mass of each transition is spread evenly on its levels (uniform on the logit scale)',
+    'mixture_transit_rho_prior': 'removed with mixture_transit_profile (transitions uniform on the logit scale)',
+    'fit_likelihood': 'the network fits, the OT and the stopping errors use the costs of fit_network_cost and fit_ot_cost on the targets',
     'mixture_middle_nodes': 'replaced by mixture_transit_nodes: levels in each interval between adjacent modes (the transitions; the central mode stays a single NB)',
     'filter_network': 'the edges below seuil_min_network_intensity are set to 0 after every network fit (the QUT sets the sparsity)',
     'seuil_min_network_variations': 'the edges below seuil_min_network_intensity are set to 0 after every network fit (the QUT sets the sparsity)',
@@ -73,9 +97,17 @@ REMOVED_PARAMETERS = {
     'n_network_fits': 'the network sub-sample fits cover every state at every update (no cap on their number)',
     'network_bic_separate': 'the EBIC pruning is always per sub-sample fit',
     'min_mode_ratio_integration': 'the number of modes is chosen by mixture_selection_criterion',
-    'soft_em_refinement': 'the soft EM with masses per time (max_iter_softEM) removes the truncation bias of the CEM',
-    'late_protein_for_autoregulation': 'removed (the mRNA memory, targets_accounting_late_mrna, lags every regulator)',
-    'late_protein_lag': 'removed: the lag of the own protein alone biased the self-regulation of the simulations; the mRNA memory (targets_accounting_late_mrna) lags every regulator',
+    'soft_em_refinement': 'removed with the soft EM: the grids (fit_grid_mixture) fit the modes from the initialization',
+    'hard_em': 'removed: the grids (fit_grid_mixture) fit the modes from the initialization',
+    'max_iter_softEM': 'removed: the grids (fit_grid_mixture) fit the modes from the initialization',
+    'max_iter_kinetics': 'removed: the grids (fit_grid_mixture) fit the modes from the initialization',
+    'preserve_mean_values': 'removed with the hard EM of the NB mixture',
+    'mean_forcing_em': 'removed with the hard EM of the NB mixture',
+    'late_protein_for_autoregulation': 'removed: no lag of the regulators',
+    'late_protein_lag': 'removed: the lag of the own protein alone biased the self-regulation of the simulations',
+    'targets_accounting_late_mrna': 'removed: the late mRNA of the cells in transition is handled by transit_destination_targets',
+    'late_mrna_nodes': 'removed with targets_accounting_late_mrna (transit_destination_targets)',
+    'late_mrna_classes': 'removed with targets_accounting_late_mrna (transit_destination_targets)',
     'inference_stochastic': 'the network fits never average kon over the protein noise (modes, or inference_mrnas_direct)',
     'model_learning': 'renamed model_learning_grn (model_learning_chrom for the chromatin opening function)',
     'n_networks': 'a single network: kon is a sigmoid between the lowest and the highest mode',
@@ -193,12 +225,31 @@ def prot_along(d1, P0, mode_init, mode_end, alpha, s, delta_t, tau, d1_end=None,
     return mode_end * s + (p2 - mode_end * s) * np.exp(-d1_end * np.maximum(tau - t2, 0))
 
 
-def match_distance(prot, kon, prot_ref, kon_ref, w_kon=0.5):
-    """Distance between states (proteins and kon) and reference states: w_kon x the L1 distance of the kon + (1 - w_kon)
-    x that of the proteins, each brought to its median over the pairs (units of the proteins and of kon not mixed)."""
+# Unitary reference proteins of the trajectory states (infer_network_simul), read by the simulations and the report
+PROT_REF_FILE = 'data_prot_ref.npy'
+
+
+def _match_scale(d):
+    """Scale of a matching term: its median over the pairs, its mean if the median is 0 (discrete states mostly
+    equal), 1 if the term is 0 everywhere (as _median_scale of the OT cost)."""
+    m = float(np.median(d))
+    if m <= 1e-2:
+        m = float(np.mean(d))
+    return m if m > 1e-2 else 1.0
+
+
+def match_distance(prot, kon, prot_ref, kon_ref, w_kon=0.5, chrom=None, chrom_ref=None):
+    """Distance between states (proteins and kon) and reference states: w_kon x the L1 distance of the discrete state +
+    (1 - w_kon) x that of the proteins, each term brought to its scale (_match_scale; units not mixed). Discrete state:
+    the kon, or (multiome, chrom / chrom_ref region levels, NaN = unknown, counted 0) the mean of the kon and chromatin
+    terms."""
     dp = cdist(prot, prot_ref, 'cityblock')
     dk = cdist(kon, kon_ref, 'cityblock')
-    return (1 - w_kon) * dp / max(np.median(dp), 1e-12) + w_kon * dk / max(np.median(dk), 1e-12)
+    ds = dk / _match_scale(dk)
+    if chrom is not None and chrom_ref is not None and np.shape(chrom)[1] > 0:
+        dc = cdist(np.nan_to_num(chrom), np.nan_to_num(chrom_ref), 'cityblock')
+        ds = 0.5 * (ds + dc / _match_scale(dc))
+    return (1 - w_kon) * dp / _match_scale(dp) + w_kon * ds
 
 
 def fill_virtual(arrays, valid, T, inside=True):
@@ -301,8 +352,12 @@ class NetworkModel:
         self.proba_init = None
         self.basins = None   # basin (mode index) of each cell and gene, (N_cells, G_tot) int
         self.modes_soft = None  # one_hot_probas = False: expected mode of each cell and gene under the posteriors updated by the network (targets of the network fit and of the network term of the OT)
-        self._target_mix = 0.0  # one_hot_probas = False: weight of the EMD basins in the network targets (1 at the first iteration of fit_network, 0 from 2 x min_n_loops)
+        self._target_mix = 0.0  # one_hot_probas = False: weight of the EMD basins in the network targets (1 at the first iteration of fit_network, 0 from min_n_loops)
+        self._gw_start = 1  # iteration (counter of the OT) where the ramp of the gene weights starts (u = 0), set by the loops of fit_network
         self.posteriors_soft = None # one_hot_probas = False: posteriors updated by the network (N_cells, G_tot, M), targets of the free-running fit (mode expected under them)
+        # transit_destination_targets: network targets of the real cells (kon) of their basin and under their posteriors,
+        # and target (kon) of each level for each cell (N_cells, G_tot, L); None: the levels themselves
+        self.modes_target, self.modes_soft_target, self.level_targets = None, None, None
 
         self.n_stimuli = n_stimuli
         self._stim_schedule = None
@@ -319,6 +374,7 @@ class NetworkModel:
         self.mixed_z = None            # mixed_effect_model_conditions: (C, G, G) posterior z of the deviations of each patient
         self.condition_names = None    # labels of the network conditions (obs['network_condition'])
         self.gene_mask = None          # (n_samples, G_tot) bool: genes active in each sample (select_genes_per_condition); None = all
+        self.growth_cols = None        # genes (indices without the stimuli) read by the proliferation rates (var['growth_gene'] of select_genes); None = all
         self.d_samples = None          # (n_samples, 2, G_tot) rates of each sample in fit_network (refine_in_loop per condition); None = self.d
 
         ### Pipeline (run.sh / cardamomot pipeline): data and steps, fixed per project in Data/CardamomOT_inputs.xlsx
@@ -339,45 +395,53 @@ class NetworkModel:
         self.report_log1p = True                 # report UMAPs: log1p of the counts
         self.report_n_umap = 4000                # report: maximal number of cells per stage in the UMAPs (0 = all)
         self.cell_depth_for_representation = True    # report, cell-type classifiers: counts / depth factor (if computed) for data and model draws (drawn at the depth of the cells they mimic); False = raw counts
+        self.capture_depth_for_representation = True  # multiome, check steps and report: fragments of the model drawn at the reference capture (median, capture factor 1) and data fragments / capture factor (q / q_ref); False = model drawn at the capture of the cells they mimic, data raw
         self.embedding_method_visualization = 'umap'           # report: 2-D embeddings with 'umap', 'pca' or 'phate'
         self.classifier_method = 'logistic'  # cell types of the model outputs (report, notebooks): 'random_forest' or 'logistic'
         self.classifier_balance = 0.5  # exponent gamma in [0, 1] of the class weights of these classifiers: each cell weighted by 1 / count^gamma of its type in its sample, so that a type of frequency f weighs f^(1 - gamma): 0 = frequencies of the data (rare types under-predicted), 1 = every type alike (rare types over-predicted), between = imbalance compressed
 
         ### Default behaviour
-        self.seed = None # Random seed for reproducibility (main process and parallel workers); None = not seeded (runs vary)
+        self.seed = None # Random seed for reproducibility (main process and parallel workers); None = not seeded (runs vary), except the simulations (WT, KO/OV, test, count draws), always seeded (0 if None) so that they share their random numbers
 
         ## Compute mixture parameters
-        self.hard_em = False # NB mixture: classification EM (CEM) refining the initial modes before the grids; off by default
-        self.max_iter_softEM = 0 # NB mixture: iterations of the soft EM (masses per time) after the CEM; 0 / False (default): no soft EM
-        self.preserve_mean_values = 1 # hard_em only: CEM masses per time preserving the mean of each time
-        self.mean_forcing_em = 1.0 # hard_em only: strength of the mean correction of the CEM masses (the higher the more)
         self.force_basins = 1.0 # Do we want to ensure the means to be preserved by the NB mixture ? It may not preserve multistability
         self.temporal_basins = 1 # Is it preserved temporally ?
         self.seuil = 1e-2 # minimum for beta mixture parameters (second parameters)
-        self.batch_size_mixture = 4096 # Maximum number of cells per time used for mixture calibration in the inference.
+        self.batch_size_mixture = 4096 # NB mixture: at most this many cells per time for its initialization (initial_modes, single_mode; None: all); the grids use every cell
 
         # Observation model of the network terms
         self.min_mixture_components = 1 # NB mixture: minimal number of modes (1: a gene without separated modes keeps a single one)
-        self.mixture_min_percentage = 5 # NB mixture: second start of each grid at the mixture_min_percentage and 100 - mixture_min_percentage percentiles of the non-zero counts (at the reference depth), the first being the modes of the initialization + hard_em + soft EM, the start of best likelihood being kept for each number of levels; and upper bound of the mean of the high mode: the value above which lie the mixture_min_percentage % highest cells of the gene, at the time where it is the highest (so that the high mode does not drift to the tail of the counts). 0: first start only, no bound
+        self.mixture_min_percentage = 5 # NB mixture: second start of each grid at the mixture_min_percentage and 100 - mixture_min_percentage percentiles of the non-zero counts (at the reference depth), the first being the modes of the initialization, the start of best likelihood being kept for each number of levels; and upper bound of the mean of the high mode: the value above which lie the mixture_min_percentage % highest cells of the gene, at the time where it is the highest (so that the high mode does not drift to the tail of the counts). 0: first start only, no bound
         self.criterion_weights_per_time = False # mixture_selection_criterion: False = the level weights counted once (permissive: the weights of the times are pulled together by their Dirichlet prior), True = once per time
-        self.mixture_transit_nodes = 3 # >= 1: each number of modes is also a candidate with the transitions between adjacent modes, this many levels in each interval (regular on the logit scale of sigma, the mass of each transition per time spread evenly), kept by BIC against the modes alone, at the number of modes chosen; 0: modes only
-        self.mixture_selection_criterion = 'bic' # number of modes (2..max_grid_levels, central plateaus) of each gene, NB alone: 'icl' = BIC + 2 x entropy of the posteriors (penalises overlapping modes: stringent on the plateaus), 'bic' = -2 loglik + p log n; one mode against more, and the transitions at the chosen number of modes, always by BIC
-        self.mixture_transit_selection = 'bic' # transitions at the chosen number of modes: 'likelihood' = kept whenever they increase the likelihood, 'bic' = kept when they lower the BIC (one parameter per transition)
+        self.mixture_transit_nodes = 1 # >= 1: every number of modes of two or more has the transitions between adjacent modes, this many levels in each interval (regular on the logit scale of sigma, the mass of each transition per time spread evenly on them: uniform on the logit scale), free in the criteria (always there, nearly empty for a gene that hardly switches: they must not penalise its modes); with central modes, one transition from the lowest to the highest mode for the choice of the number of modes (a central mode = an accumulation on top of it), freed per interval once chosen; 0: modes only
+        self.mixture_selection_criterion = 'bic' # number of modes (2..max_grid_levels, central plateaus) of each gene, NB alone: 'icl' = BIC + 2 x entropy of the posteriors (penalises overlapping modes: stringent on the plateaus), 'bic' = -2 loglik + p log n; each number of modes with its transitions; one mode against two always by BIC
         self.mixture_central_position = None # three modes: position sigma of the central mode between the extremes, fixed (0.5: the middle; more modes: evenly spaced central modes); None: learned in the M-step within [0.05, 0.95]
-        self.max_grid_levels = 3 # >= 2: the mixture of each gene is the continuous model of the counts, NB of the burst frequency k_low + (k_high - k_low) sigma at the depth of the cell, sigma on two extreme modes and up to max_grid_levels - 2 central modes at positions learned between them, with weights per time (fit_grid_mixture, from the modes of the initialization + hard_em + soft EM and from percentiles of the counts); its levels are the modes of the whole inference (basins, forcing, targets of the network); one mode against more is chosen per gene by BIC, the number of modes among 2..max_grid_levels by mixture_selection_criterion, and the transitions between the modes (mixture_transit_nodes) by BIC.
-        self.dispersion_max = 9.0 # NB mixture: cap of the rate c of the counts NB(k, c) (Fano factor 1 + 1 / c at least 1 + 1 / dispersion_max), applied while fitting (initialisation, CEM, soft EM, levels of the grid): Poisson-like genes would otherwise drift towards c -> infinity at fixed k / c
+        self.max_grid_levels = 3 # >= 2: the mixture of each gene is the continuous model of the counts, NB of the burst frequency k_low + (k_high - k_low) sigma at the depth of the cell, sigma on two extreme modes and up to max_grid_levels - 2 central modes at positions learned between them, with weights per time (fit_grid_mixture, from the modes of the initialization and from percentiles of the counts); its levels are the modes of the whole inference (basins, forcing, targets of the network); one mode against more is chosen per gene by BIC, the number of modes among 2..max_grid_levels by mixture_selection_criterion, each with the transitions between its modes (mixture_transit_nodes).
+        self.multiome = False # infer_mixture: joint mixture of the RNA and of the ATAC fragments of the regions linked to each gene (Data/atac.h5ad, CardamomOT/multiome; genes with regions: 2 modes of sigma, or 3 with a central one when max_grid_levels >= 3, the other intermediate stable levels from the chromatin); False: RNA only
+        self.max_chrom_levels = 2 # multiome: >= 2 accessibility levels per region (0, 1 and learned intermediate levels, start np.linspace), chosen per region by BIC on the joint likelihood, with the RNA transitions in the fit; several regions per gene give intermediate gates with 2 levels already
+        self.max_regions_per_gene = 3 # multiome: genes with at most this many selected peaks are first fitted with each peak as a module of its own (layer 1), then grouped into max_modules_per_gene modules by the within-time correlation of their levels; genes with more peaks are grouped directly from their fragments alone (pairwise co-occurrence per time)
+        self.max_modules_per_gene = 1 # multiome: at most this many chromatin modules per gene (one switch each, read through its peaks with loadings learned in the mixture), their number chosen by BIC; 1 = a single chromatin variable per gene
+        self.estimate_gate_offset = False # multiome: gate offset g0 of each gene (transcription with closed chromatin, k_low + dk g0) learned in the mixture against g0 = 0 by BIC; False = g0 = 0 (closed chromatin transcribes at k_low)
+        self.max_chrom_states = 8 # multiome: at most this many chromatin states per gene (product of the levels of its modules, or of its peaks in layer 1); a level that would exceed it is not tried
+        self.compute_atac_capture = True # multiome, estimate_atac_capture: capture q_n of each cell from reference peaks always open (whole peak set of Data/atac.h5ad), written to obs['atac_capture']; False = only reads an existing one (never removed)
+        self.atac_capture_reference_peaks = 1000 # multiome, estimate_atac_capture: number of reference peaks (most detected, then most homogeneous across the groups sample / time / cell type)
+        self.atac_copies = 2 # multiome: copies of each region, moving together: fragments ~ Binomial(atac_copies, level x capture + (1 - level) x eps)
+        self.atac_eps_max = 0.1 # multiome: upper bound of the background eps of each region (fragment probability of a closed copy)
+        self.atac_eps_prior = 0.01 # multiome: mean of the weak prior on eps of each region; var['atac_eps_prior'] of Data/atac.h5ad per region where given (e.g. from the fragments outside peaks)
+        self.atac_eps_prior_count = 10 # multiome: weight of that prior, in closed copies seen (0: no prior); sets eps where a region is never closed
+        self.dispersion_max = 9.0 # NB mixture: cap of the rate c of the counts NB(k, c) (Fano factor 1 + 1 / c at least 1 + 1 / dispersion_max), applied while fitting (initialization, single mode, levels of the grid): Poisson-like genes would otherwise drift towards c -> infinity at fixed k / c
         self.grid_network_precision_max = 100 # upper bound of the precision kappa of the network prior on the levels in the basin updates (kappa_estimation), estimated per sample and gene at each update for every gene of two levels or more, at least 1
-        self.kappa_estimation = 'moments' # precision kappa of the network prior on the levels (basin updates, score 'marginal', fit_likelihood), per sample and gene, every gene of two levels or more included (a tempered Bernoulli for two levels), within [1, grid_network_precision_max]: 'moments' = moment matching, exp(-kappa C) taken as locally Gaussian (mean (1 / C'') / mean (level - sigma)^2; underestimates kappa for the ordinal prior); 'likelihood' = the kappa maximising the likelihood of the counts of the cells under the prior at the current sigma, sum_i log sum_l exp(ll_il) p(l | sigma_i; kappa) (grid in log kappa)
+        self.kappa_estimation = 'moments' # precision kappa of the network prior on the levels (basin updates, score 'marginal'), per sample and gene, every gene of two levels or more included (a tempered Bernoulli for two levels), within [1, grid_network_precision_max]: 'moments' = moment matching, exp(-kappa C) taken as locally Gaussian (mean (1 / C'') / mean (level - sigma)^2; underestimates kappa for the ordinal prior); 'likelihood' = the kappa maximising the likelihood of the counts of the cells under the prior at the current sigma, sum_i log sum_l exp(ll_il) p(l | sigma_i; kappa) (grid in log kappa)
 
         ## Basins of the cells (EM of fit_network)
         self.one_hot_probas = True # basin of each cell (forcing of the trajectories) = mass-constrained assignment (EMD) of the mixture posteriors under the mode masses, then of the costs with the network term (ramped, weighted per gene) in fit_network, in both cases; True: network fit on these basins (classification EM); False: network fit on the expected modes under the posteriors updated by the network, entropic OT of regularization 1 under the same masses with the network term at full weight (E-step: posterior x network prior x mass factors), the targets going from the EMD basins at the first iteration to these expected modes at 2 x min_n_loops
+        self.transit_destination_targets = True # True: the network target of a cell on a transition level is that of the mode it is going to, P(rise) x upper mode + (1 - P(rise)) x lower mode, P(rise) per cell from its trajectories (prior share of rises pi: the moves up and down of the trajectories landed on the cell, from the previous state and to the next one, with one pseudo-move at the position of the level, the moves weighted from 0 at the first iteration to 1 at min_n_loops: from the targets of False to the trajectories) and the network term of the basin updates at the cell's proteins, the level costing -log((1 - pi) exp(-lambda C_low) + pi exp(-lambda C_up)) (basins, soft posteriors, score 'marginal'); False: the position of the level; not with weight_network_distribution
         self.weight_network_distribution = 0 # one_hot_probas = False, targets of more than two levels: weight of the distribution term of the network fit and of the stopping error, sum over (sample, time) of sum_i (sigma_(i) - q_i)^2 (sorted sigmas against the quantiles of the levels under the mean posterior of the cells: 1-D Wasserstein-2), so that the network keeps the spread of the targets and not only their mean per cell; ~2 x the weight of the cross-entropy near sigma = 0.5; 0: not computed
 
-        self.targets_accounting_late_mrna = False # True: the mRNA of a cell reflects its burst frequency over ~1 / d0 before the observation (d0 >= min_ratio x d1): every comparison of sigma with the mode of a cell (network fit, OT, basin updates, stopping error, score of the model learning, free-running fit, kon_theta, simulated counts) takes sigma along the memory of its mRNA (late_mrna_nodes); the forcing switches (alpha) when the network commits, delayed by the equivalent step of the mRNA when the forcing is the mRNA level (adaptive shrinkage, no mrna_bridge)
-        self.late_mrna_nodes = 4 # with targets_accounting_late_mrna, for the network fit, the stopping error, the basin updates and the score of the model learning: 1 = single lagged node per class of targets (late_mrna_classes): sigma at the proteins (1 - exp(-d0 dt)) / d0 before the state, the mean of the memory kernel truncated at the start of the interval; Q >= 2 = sigma averaged on Q nodes over the last min(interval, 5 / d0) hours with the weights d0 exp(-d0 (t - s)) of each target (mass before the window on the earliest node), Q + 1 evaluations of sigma. The OT, the free-running fit, kon_theta and the simulated counts, which evaluate sigma many times, always use the single lagged nodes
-        self.late_mrna_classes = 3 # with targets_accounting_late_mrna: classes of the targets by d0 (equal sizes), each with its single lagged node (the mean lag of its genes): sigma of each target at the lag of its class, cost x classes of the single node
         self.weight_flow_matching = 1/3 # weight of the flow-matching term of the network fits (end-state term: 1 - weight), ramped from 0 at the first iteration to this value at min_n_loops
-        self.flow_matching_nodes = 1 # flow matching: nodes in each interval around the switch a of the state (mean of the alphas of the genes that change mode): just after it (a + 0.1, at a when a >= 1/2), then equally spaced on [0, a] and [a, 1] alternately; equally weighted, the regulators at their protein states there and the target at its kon in force (mode of the start state before its switch alpha, of the end state after it)
+        self.flow_matching_nodes = 1 # flow matching: number of nodes in each interval, equally weighted, placed by flow_matching_nodes_position; the regulators at their protein states there and each target at its kon in force (mode of the start state before its switch alpha, of the end state after it)
+        self.flow_matching_nodes_position = 'mean' # 'mean': around the mean switch a of the state (alphas of the genes that change mode): a itself if the number of nodes is odd, then as many nodes equally spaced inside [0, a] as inside [a, 1] (1: a; 2: a / 2, (1 + a) / 2; 3: the three); None: equally spaced inside the interval, (q + 1) / (Q + 1)
+        self.flow_matching_in_ot = False # True: the network term of the OT cost also has the flow-matching term, at the weight of the network fits (same ramp), on the nodes of each pair (same bridge as its end protein); much more computation
                    
         # Per-cell sequencing depth
         self.depth_model = 'mean' # with depth factors: 'burst_frequency' = the depth multiplies the burst frequency, NB(k s, c) (Fano factor independent of the depth); 'mean' = it multiplies only the mean, NB(k, c / s) (dispersion k fixed, as scVI)
@@ -389,49 +453,74 @@ class NetworkModel:
         self.depth_by_cell_type = False     # estimate s_i within (sample, time, cell type) groups; False = (sample, time) only:
                                             # cell types derive from expression, normalising within them pulls cells to their type (circular)
         ## Infer network (single network: kon = sigmoid between the lowest and the highest mode of each gene)
+        
         # Loop for the inference
         self.min_n_loops = 10 # minimal number of iterations in inference loops
-        self.fit_ot_cost = 'ordinal' # network term of the OT cost of the trajectories: 'ce' = cross-entropy KL(tau || sigma), genes weighted by w = 1 - k_low / k_high; 'euclidean' = 2 (sigma - tau)^2 (uniform resolution of the levels, while the cross-entropy resolves the extreme levels finely and the intermediate ones coarsely), genes weighted by w^2 (kon in units of the highest mode); 'ordinal' = cross-entropy through two monotone warps of [0, 1] sending the central main mode (three main modes; with more, the central one nearest to 1/2) to 1 - 0.05 and 0.05, so that it is resolved as finely as the extreme modes (the cross-entropy with two main modes), genes weighted by w; with soft targets (one_hot_probas = False), against the expected warped targets of the levels E_q[T_k(tau_l)] (the network fit, the OT, the stopping errors, the score and the free-running fit: a cell split between the extreme modes is not taken for the central one); the stopping errors use the same cost and gene weights
-        self.fit_network_cost = 'ordinal' # data term of the network fit (and its QUT, and the 'ce' score of model_learning_score) and network prior on the levels of the basin updates (and the 'marginal' score), so that the EM is coherent: 'ce' = cross-entropy (logistic regression on tau, convex), prior exp(-kappa KL(tau_l || sigma)) ~ Binomial(kappa tau_l; kappa, sigma) (Bernoulli of sigma for two levels); 'euclidean' = 2 (sigma - tau)^2 (non-convex), Gaussian prior exp(-2 kappa (tau_l - sigma)^2); 'ordinal' = the ordinal cost of fit_ot_cost (non-convex), prior exp(-kappa ordinal(sigma, tau_l)), soft targets the expected warped levels; 'ordinal' not with mixed_effect_model_conditions
-        self.fit_likelihood = False # False: the network fit on the targets (expected levels: EM with an approximate M-step beyond two levels); 'network': on the states with a real cell, the negative log-likelihood of its counts under the prior of fit_network_cost with the kappa of the basins (exact M-step: the 'marginal' score of the model learning), on the other states and on the nodes of the flow matching that of their target level, -log p(level | sigma) (same units); 'network+ot': also the network term of the OT of the trajectories (likelihood of the counts of each real cell at the end state of each trajectory; then the stopping errors too, the gene weights of the OT in fit_network_cost and their last stage on the null deviance of this likelihood; on the test set with the kappa of each sample at the end of the training); the costs of fit_network_cost / fit_ot_cost until min_n_loops; not with mixed_effect_model_conditions
-        self.fit_network_balance = 0.5 # exponent gamma in [0, 1] of the balance of the two extreme modes in the network fit (and its QUT): per sample, each state belongs to the highest mode in proportion to its position u between the lowest (0) and highest (1) modes (any intermediate mode, even a central one, split between them pro rata) and to the lowest for the rest, frequencies = mean memberships floored at 0.05, weight (1 - u) / f_low^gamma + u / f_high^gamma, mean 1 per sample, so that each extreme mode (with its share of the intermediate states) weighs frequency^(1 - gamma): 0 (False) = the frequencies of the data (maximum likelihood), 1 (True) = every main mode alike, between = differences compressed (not with mixed_effect_model_conditions)
-        self.ot_gene_weight_schedule = True # gene weights of the network term of the OT and of the EMD basins always go from 1 - k_low / k_high (squared for the euclidean OT, iteration 1) to equal weights (min_n_loops), geometric interpolation, same sum; True: then, for the OT only, to 1 / null deviance of the gene in fit_ot_cost (of the likelihood of the counts with fit_likelihood 'network+ot') (2 x min_n_loops; mean cost of the best constant prediction over the basins of the real cells of the sample, 2 Var(tau) for the euclidean cost, floored at that of a gene of std 0.05: each gene weighs as the fraction of its deviance explained, a population missed costing the same whatever its share), the loop not stopping before; False: equal weights from min_n_loops on. The free-running fit of the refine uses the weights of the end of this schedule (on the hard modes of each sample, in its cost sde_mode_cost)
+        self.fit_ot_cost = 'ce' # network term of the OT cost of the trajectories: 'ce' = cross-entropy KL(tau || sigma), genes weighted by w = 1 - k_low / k_high; 'euclidean' = 2 (sigma - tau)^2 (uniform resolution of the levels, while the cross-entropy resolves the extreme levels finely and the intermediate ones coarsely), genes weighted by w^2 (kon in units of the highest mode); 'ordinal' = cross-entropy through two monotone warps of [0, 1] sending the central main mode (three main modes; with more, the central one nearest to 1/2) to 1 - 0.05 and 0.05, so that it is resolved as finely as the extreme modes (the cross-entropy with two main modes), genes weighted by w; with soft targets (one_hot_probas = False), against the expected warped targets of the levels E_q[T_k(tau_l)] (the network fit, the OT, the stopping errors, the score and the free-running fit: a cell split between the extreme modes is not taken for the central one); the stopping errors use the same cost and gene weights
+        self.ot_cost_scaling = 'median' # OT cost of the trajectories: estimator of the scale of each term; reference: the scale of the excess of the network term (prediction) over the best source of each target, to which are brought the chromatin term (prediction, on its excess) and the mRNA (with the gates) and protein terms (displacements between the two times, on themselves); the entropic regularization, the unbalanced relaxation and the transition penalty relative to the scale of the excess of the total cost (the plans only see the differences between the sources of a target); classical OT: scale of the distances. 'median' = median over the pairs; 'spread' = spread over the sources of each target (q90 - q10, median over the targets), which sets the influence of each term on the plans (their weights then act as such); 'mean' = mean over the pairs, the term clipped for each target at its quantile ot_cost_clip over the sources (on an excess, no collapse when most sources tie, unlike the median)
+        self.ot_cost_clip = 0.8 # ot_cost_scaling 'mean': quantile over the sources of each target at which the term is clipped (robust to the pairs of very large cost, which the plans exclude anyway); 1: plain mean
+        self.fit_network_cost = 'ce' # data term of the network fit (and its QUT, and the 'ce' score of model_learning_score) and network prior on the levels of the basin updates (and the 'marginal' score), so that the EM is coherent: 'ce' = cross-entropy (logistic regression on tau, convex), prior exp(-kappa KL(tau_l || sigma)) ~ Binomial(kappa tau_l; kappa, sigma) (Bernoulli of sigma for two levels); 'euclidean' = 2 (sigma - tau)^2 (non-convex), Gaussian prior exp(-2 kappa (tau_l - sigma)^2); 'ordinal' = the ordinal cost of fit_ot_cost (non-convex), prior exp(-kappa ordinal(sigma, tau_l)), soft targets the expected warped levels; 'ordinal' not with mixed_effect_model_conditions. Multiome (genes with regions): every network cost compares sigma with u = RNA position / gate (target of sigma), weighted by the gate (g C(sigma, u)), the central mode of the ordinal cost being that of sigma (mu), never a gate
+        self.ot_gene_weight_schedule = True # gene weights of the network term of the OT and of the EMD basins stay at 1 - k_low / k_high (squared for the euclidean OT) until min_n_loops (with model_learning_grn, the last iteration of its family selection), then go to their end weights over min_n_loops iterations, a single geometric ramp, same sum: equal weights for the EMD basins, and for the OT with False; True: for the OT, 1 / null deviance of the gene in fit_ot_cost (mean cost of the best constant prediction over the basins of the real cells of the sample, 2 Var(tau) for the euclidean cost, floored at that of a gene of std 0.05: each gene weighs as the fraction of its deviance explained, a population missed costing the same whatever its share); False: equal weights at the end; in both, the stopping counter starts at the end of the ramp. The free-running fit of the refine uses the weights of the end of this schedule (on the hard modes of each sample, in its cost sde_mode_cost)
         self.count_max = 5 # Stopping criteria
         self.max_iter = 40 # max iteration for main loop
+        
         # Trajectory inference with OT
         self.stopThr_init = 1e-7 # initial tolerance for sinkhorn algorithm
         self.batch_size_traj = 1024 # Maximum number of cells used per time point per sample for solving EOT problems in the inference.
         self.batch_size_traj_exp = 1024 # Target size of the real (experimental) cell batches matched against each reconstruction batch; decoupled from batch_size_traj so the OT target pool can stay well-sized even when batch_size_traj is kept small for cost.
         self.n_strata_traj = 10 # Real-cell batches are stratified by cell type if available, else by this number of k-means clusters (0 = uniform batches)
-        self.transition_constraint_weight = 1.0 # samples with transition_rates / TRANSk: their OT plans keep, for each source cell type, the split of its mass among the target types of the model of the types (rows of exp(G dt), G = transitions + net rates of the interval), by a KL penalty of weight w x typical excess cost, in the units of unbalanced_reg (trajectory OT: exponent fixed at every iteration as the target relaxation) and of growth_reg_source (growth pass: not annealed); w below them: a composition of the targets off the model goes mostly into the splits rather than into the target marginal or the growth (R_opt); inf: exact split, 0: no constraint (the growth of each type stays with the marginals)
+        self.transition_constraint_weight = 0.5 # samples with transition_rates / TRANSk: their OT plans keep, for each source cell type, the split of its mass among the target types of the model of the types (rows of exp(G dt), G = transitions + net rates of the interval), by a KL penalty of weight w x typical excess cost, in the units of unbalanced_reg (trajectory OT: exponent fixed at every iteration as the target relaxation) and of growth_reg_source (growth pass: not annealed); w below them: a composition of the targets off the model goes mostly into the splits rather than into the target marginal or the growth (R_opt); inf: exact split, 0: no constraint (the growth of each type stays with the marginals)
         self.unbalanced_reg = 10.0 # UOT relaxation of the target marginal if > 0: exponent f = reg_m / (reg_m + reg) of its value for reg_m = unbalanced_reg x typical excess cost and the entropic regularization of min_n_loops, fixed at every iteration; OT if 0. Higher = more constrained marginals (uncertainty of the proliferation rates)
         self.init_entropic_noise = 1.0 # Initial entropic regularization of the OT, relative to the typical excess cost of a pair (decreasing with the iteration)
         self.intensity_prior = 100 # mRNA term of the OT cost while n_iter <= intensity_prior (decreasing weight); < 1: random couplings at the first iteration, then network term only
         self.quant_samples = .95 # Quantile of cells number per sample to use for inference
+        
         # Protein trajectories: forcing by the modes or the observed mRNA, scales
-        self.inference_mrnas_direct = False # True: fit_network trajectories driven by the observed mRNA (shrunk modes, adaptive_shrinkage); False: by the modes only
-        self.mrna_bridge = True # True: proteins from the linear mRNA bridges between observed mRNAs (prot_bridge_end, d0 >= min_ratio d1); False: shrunk modes (adaptive_shrinkage)
+        self.inference_mrnas_direct = True # True: fit_network proteins from the linear mRNA bridges between observed mRNAs (prot_bridge_end, d0 >= min_ratio d1); False: driven by the modes only
         self.scale_proteins = 1 # Eventually rescale protein values (recommended:1-2)
         self.scale_mrnas = 100 # Eventually rescale mRNA values (recommended:100)
+        
         # Inference of alpha = switch moment between each timepoint and modes
         self.alpha_threshold = .6 # max = 1, thershold for important transition to update alpha full
-        self.n_pas = 25 # number of timesteps between timepoints for inference of alpha
+        self.n_pas = 20 # number of timesteps between timepoints for inference of alpha
         self.force_n_pas = False # if True, use n_pas as-is instead of auto-flooring it to the inter-timepoint interval length
+        
         # Network inference with scipy
         self.qut_level = 0.05 # network fits: sparsity level = quantile universal threshold, level-quantile of the largest gradient at the null model under permuted targets (probability that no null edge enters a target without regulator); first fit, and refinement (garrote: its own threshold, theta of the first fit fixed)
         self.qut_n_perm = 20 # network fits: permutations of the target per fit for the quantile universal threshold
-        self.network_ridge = 20 # network fits: Gaussian prior on the effect of each edge on the logit (w theta sd of the regulator), sd 2 logit(1 - 1/network_ridge); bounds the edges of nearly separable targets; not in the refits of the EBIC path (bounds only)
-        self.network_relaxed = False # network fits: refinement without penalty (relaxed lasso): the first fit (QUT + ridge) sets the support and signs, the refinement re-estimates the effects on it without the L1 shrinkage, keeping the ridge (network_ridge) and the bounds; False: adaptive lasso at its own QUT
+        self.network_ridge = 20 # network fits: Gaussian prior on the effect of each edge on the logit (w theta sd of the regulator), sd 2 logit(1 - 1/network_ridge); bounds the edges of nearly separable targets; kept in every refit (refinement, order refit and path of the EBIC; their deviance on the data terms only), without the L1 of the QUT there
+        self.network_relaxed = True # network fits: refinement without penalty (relaxed lasso): the first fit (QUT + ridge) sets the support and signs, the refinement re-estimates the effects on it without the L1 shrinkage, keeping the ridge (network_ridge) and the bounds; False: adaptive lasso at its own QUT
         self.max_bound = 10 # network fits, adaptive-lasso refinement (network_relaxed False): corrections c_e (theta_e = c_e theta_tmp_e) in [0, max_bound] along the loops (_refine_max_bound)
-        self.refine_max_bound = 3 # network fits, relaxed refinement (network_relaxed True), EBIC path (network_bic_in_loop / _end, times S / S_A) and every fit out of the loops (final refit): corrections c_e (theta_e = c_e theta_tmp_e) in [0, refine_max_bound]
-        self.network_bic_pruning_end = False # end of fit_network: regulators of each target selected by an extended BIC along the path of their strengths (|theta|, the proteins being normalised per gene), refits without L1 on the k strongest; the strongest always kept; always per sub-sample of the network fits (each fit pruned on its own states, then averaged: n of the same order everywhere, edges kept by some fits only shrink in the mean), the path from the first fit of each (core_inference, corrections up to refine_max_bound S / S_A) in place of its refinement (from the current network if it changed since the fits); skipped when network_bic_in_loop pruned the network in the loop; refine_network_degradations keeps this support (refinement by the free-running fit, and its network refit with sde_refit_network or refine_theta_with_sde = False: zeros kept, no pruning), except with sde_free_theta (network learned from scratch)
-        self.network_bic_in_loop = True # EBIC pruning of every network update of the EM loop from min_n_loops + 1 on, once the family selection of model_learning_grn is over (trajectories, basins and alphas then built on the pruned network): the path from the first fit (core_inference) replaces the refinement (corrections up to refine_max_bound S / S_A, its point with every candidate being the relaxed refinement); when it ran, no end pass (network_bic_pruning_end)
+        self.refine_max_bound = 1 # network fits, relaxed refinement (network_relaxed True), EBIC path (network_bic_in_loop / _end; no transfer of the removed edges) and every fit out of the loops (final refit): corrections c_e (theta_e = c_e theta_tmp_e) in [0, refine_max_bound]
+        self.network_bic_pruning_end = True # end of fit_network: regulators of each target selected by an extended BIC along the path of their strengths (|theta|, the proteins being normalised per gene), refits without L1 on the k strongest; the strongest always kept; always per sub-sample of the network fits (each fit pruned on its own states, then averaged: n of the same order everywhere, edges kept by some fits only shrink in the mean), the path from the first fit of each (core_inference, corrections up to refine_max_bound) in place of its refinement (from the current network if it changed since the fits); skipped when network_bic_in_loop pruned the network in the loop; refine_network_degradations keeps this support (refinement by the free-running fit
+        self.network_bic_in_loop = True # EBIC pruning of every network update of the EM loop from min_n_loops + 1 on, once the family selection of model_learning_grn is over (trajectories, basins and alphas then built on the pruned network): the path from the first fit (core_inference) replaces the refinement (corrections up to refine_max_bound, its point with every candidate being the relaxed refinement); when it ran, no end pass (network_bic_pruning_end)
+        self.network_bic_debias_bound = True # network fits of the loops and final refit: per-edge bounds of the corrections times c_e >= 1 = network_bic_debias_steps Newton steps (BFGS-updated Hessian) on the data terms of the refits from the first fit (the shrinkage left by its penalties; network_bic_debias_joint): refine_max_bound c_e in the EBIC path, max_bound c_e (adaptive lasso) or refine_max_bound c_e (network_relaxed) in the refinement of the loops, refine_max_bound c_e in the final refit; same in the fits of the chromatin regions (fit_region, with the speed profiled too); c_e in network_bic_selection.csv (debias, GRN); False: c_e = 1
+        self.network_bic_debias_steps = 5 # network_bic_debias_bound: number of Newton steps (BFGS-updated Hessian after the first) computing c_e, GRN and chromatin regions; 1 = one plain Newton step (smaller c_e), more = closer to the optimum of the unpenalised refit
+        self.network_bic_debias_joint = True # network_bic_debias_bound: c_e of all the edges together with the free basals (and the speed for the chromatin regions), the Hessian damped where nearly collinear (smallest eigenvalue of its correlation form lifted to 0.01), a correction going below 1 kept at 1 without refitting the others (no transfer of effects); False: each edge alone with the free basals profiled out (the others at 1; overestimates c_e of correlated regulators of the same sign)
+        self.network_bic_ordered = True # EBIC path (GRN and chromatin regions): bound factors of its refits (refine_max_bound, times c_e with network_bic_debias_bound) non-increasing along its order: each edge at most the smallest factor of the edges before it, so that the ratios of the largest values allowed never exceed those of the first fit (an edge entering later never allowed more relative growth than those before it); no constraint within a tie group (network_bic_tie); signed priors at their rank (value inferred, never removed), the anchor out; limits the maximum allowed, not the fitted values
         self.network_bic_gamma = 0.8 # EBIC pruning: k log(real cells) + 2 gamma log C(K, k) for k regulators among the K candidates of the first fit (Chen & Chen 2008)
-        self.network_bic_max_regulators = 10 # EBIC pruning: hard cap of the regulators per target tested along the path (the weaker candidates removed; None: no cap)
-        self.network_bic_tie = 0.8 # EBIC pruning: a regulator of the path at least this fraction as strong as the previous one (score of the order: |theta| of the first fit, or its effect in the segments with network_bic_time) enters or leaves with it (chains split into pairs; None: off)
-        self.network_bic_time = True # EBIC pruning: order of the path given the changes of each target in time: per sample, its time course (mean change of its trajectories between times, on every state of the network update, the same segments for all the sub-samples) cut into segments each covering one of its changes (from its start to its end, network_bic_change_rate: the regulators act through their proteins, which vary while the kon of the target switches), the other times left out; the candidates (stimuli included) sorted by the effects they exert in one refit of all of them on these segments with a basal per (sample, segment) (spread of their terms of the logit within the segments): first those moving with the target where it changes, then the others in the order of the first fit (a regulator constant over a change gets no credit for it); targets without change keep the order of the first fit; path points and criterion unchanged
-        self.network_bic_change_rate = 1/5 # network_bic_time: least move of the target counted as a change: mean over its trajectories (not weighted by fit_network_balance) of |change of the target| (normalised kon: 0 lowest, 1 highest mode of the sample, intermediate modes in proportion; trajectories moving both ways do not cancel out, unlike the mean; without trajectories, W1 between the marginals); smaller returns of the trajectories ignored; a change in several steps, even across a plateau, is one change; smaller = more and shorter segments
-        self.network_batch_states_per_param = 15 # Trajectory states per parameter of a target-gene fit: network sub-sample size = network_batch_states_per_param x parameters (stratified by time and sample), parameters = effective regulators x network conditions + per-sample basals, effective regulators = min(K, max(s log K, largest first-fit support)) for K candidates and s = network_bic_max_regulators (lasso-type rate s log K)
+        self.network_bic_max_regulators = 10 # hard cap of the regulators of each target gene and chromatin region after every network fit, before the EBIC pruning too (sparse network for the OT from the start): refinement on the strongest of the first fit (order and tie groups of the EBIC path; anchor and signed priors kept, not counted), mean of the sub-sample fits capped on its |theta|, EBIC path stopped there (the weaker candidates removed); None: no cap; off with hard_forcing_ref
+        self.network_bic_tie = 0.8 # EBIC pruning: a regulator of the path at least this fraction as strong as the previous one (score of the order: |theta| of the first fit) enters or leaves with it (chains split into pairs; None: off)
+        self.network_batches = True # network fits (EM loop, family selection, EBIC, final refit): True = fits on stratified sub-samples (batches) of the trajectory states, then their mean (sizes: network_batch_states_per_param); False = one fit on all the states, no split nor mean
+        self.network_batch_states_per_param = 20 # Trajectory states per parameter of a target-gene fit: network sub-sample size = network_batch_states_per_param x parameters (stratified by time and sample), parameters = effective regulators x network conditions + per-sample basals, effective regulators = min(K, max(s log K, largest first-fit support)) for K candidates and s = network_bic_max_regulators (lasso-type rate s log K), capped at half of the states of the update
+        self.network_min_batches = 4 # network fits with network_batches: minimal number of sub-samples of an update (stratified, overlapping when the states would fill fewer), each of at most half of its states
+        
+        self.chrom_self_regulation = False # multiome, chromatin network: True: the protein of the gene of a region among its regulators, free in the first fit, then held at its value as the anchor of the scale of the refits when the first fit keeps it, the basal held otherwise (as in the GRN); False: left out (the basal then the anchor) (the protein of a gene is a lagged copy of the accessibility of its regions, which can stand for their memory)
+        self.weight_chromatin_cost = 1.0 # multiome: weight of the chromatin term of the transport cost (-log p(fragments of the target | source, chromatin bridge) summed over the fitted regions, relative to the best source of each target and brought to the scale of the excess of the network term over the best source of each target (ot_cost_scaling)) added to the network term (gated cross-entropy); 0: none
+        self.chrom_network_mode = 'delayed' # multiome, network fits: 'full': chromatin network from the first iteration (its term in the transport cost, the switches of the trajectories and the ancestors of the E-step ramped in over min_n_loops); 'delayed': the gates of the cells only until min_n_loops (transport, network fits and errors gated, no chromatin network, no chromatin term nor interpolation), then the chromatin network as in 'full', its terms ramped in over min_n_loops from its start, and with model_learning_grn not before the families of the GRN are selected; in both, the switches of the regions inside the intervals (alpha_c) from the first iteration, under the initial chromatin network (theta = 0, basal of the mean accessibility, speeds of the mRNA clock: switch times under constant rates) until its first fit; 'gates': the gates only (ablation without chromatin network)
+        self.chrom_fit_period = 1 # multiome: the chromatin network is refitted every chrom_fit_period iterations while the GRN is still fitted, at every iteration once the GRN is frozen
+        self.chrom_error_mode = 'joint' # multiome, stopping: 'separate': an error and a counter per network, the GRN error (network term of the transport, gated) before / after its fit and the chromatin error (chromatin term of the transport, -log p(fragments of the target | source, two-node bridge) in excess of its floor -log max(L0, L1), per pair of the plans) before / after its fit; each network frozen (no more fits, kept in the transport) when its counter reaches count_max, the loop stopping when both are; 'joint': one error, the GRN error + the chromatin error at the scale of its term in the transport of the iteration (chrom_scale x the ratio of the scales, per unit of gene weight as the GRN error), both networks stopping together; the scale of the chromatin term frozen once the terms are ramped in, so that the errors of the iterations compare.
+        self.chrom_ratio_smoothing = 0.3 # multiome: weight of the current iteration in the ratio of the scales of the network and chromatin terms of the transport (geometric moving average per interval over the iterations; 1: no smoothing), frozen per interval once the chromatin terms are ramped in (end of the ramp)
+        self.chrom_qut_level = 0.1 # multiome, chromatin network fits: QUT level of the L1 (as qut_level for the GRN; higher: sparser)
+        self.chrom_min_level_fraction = 0.02 # multiome, chromatin network fits: a region whose minority level (closed or open, posterior > 0.5) holds less than this fraction of the cells has no regulators (basal and speed only), as a gene with a single mode in the GRN
+        self.chrom_network_ridge = 10 # multiome, chromatin network fits: ridge of the edge effects (as network_ridge for the GRN; lower: stronger)
+        self.chrom_speed_clock = True # multiome: speeds of the regions from the mRNA clock of infer_mixture (independent of the trajectories: contrast of the mRNA of the gene between open and closed cells, open read on the fragments alone, over the span of its basins, rho = d0 / (d0 + kbar) with the d0 of the data): values of the loop (fixed unless chrom_kbar_fit) and centres of the speed priors; False: the prior centre of the sampling times
+        self.chrom_kbar_fit = True # multiome: False = speeds of the regions fixed in the loop at those of the mRNA clock of infer_mixture (at least the lower bound of the mean accessibility), as d0 and d1 (they set the persistence of the plans), recalibrated by the free-running fit only; True = refitted in the loop (chrom_kbar_period, chrom_kbar_prior_weight); with chrom_self_regulation, by the fit without the self-regulation, then held in the fit with it
+        self.chrom_kbar_period = 3 # multiome, with chrom_kbar_fit: the speeds are held at their start values while the chromatin terms are ramped in, then fitted every chrom_kbar_period chromatin fits (held in between)
+        self.chrom_kbar_prior_weight = 10.0 # multiome, with chrom_kbar_fit: weight of the log-normal speed prior of the loop fits (variance tau0^2 / weight, tau0 = log 10), constant over the iterations
+        self.chrom_rna_readout = True # multiome: the data of a cell on its binary regions read by the joint mixture (fragments and mRNA of the gated genes: its open posterior over the mean posterior of its sample and time) in the chromatin network fits, the chromatin term of the transport and the chromatin error (QUT null: cells of the same sample and time drawn by their posterior of the drawn state); False: the fragments alone; the mRNA clock and the free-running fit always read the fragments alone (their mRNA is compared with the data otherwise)
+        self.chrom_stationary_start = True # multiome, chromatin network fits: the cells of the first time of each sample also read at the stationary law of their regions under their proteins (open probability sigma(Z(P)), the system at rest before the first time), with the weight of their intervals; False: the first time only as sources of the intervals
+                
         # Penalization/prior information
         self.stimulus = 1.0 # 1 if we simulate with a stimulus. If not we can penalize the stimulus with a value between 1 and 0: 0 = no sitmulus
         self.prior_network_pen = 1.0 # 1 if we don't use prior information. If not we can penalize the non-existing age in prior network with values between 1 and 0: 0 = impossible edge
@@ -450,7 +539,7 @@ class NetworkModel:
         self.model_learning_phi = ['herbach'] # with model_learning_grn: candidate transformations of the regulators, phi(P) = P ('identity', sigmoid of a linear input, not a default candidate: within 0.09-0.14 of the Herbach type of m = 2 on [0, Pbar], and unbounded beyond Pbar), log(1 + P / kappa) (Hill type, graded) or the Herbach type (saturating, 0 at P = 0, theta at saturation, Hill transition of coefficient m around the threshold s halfway between its low and high protein levels; form set by model_learning_herbach_form; one candidate per m of model_learning_herbach_m); a single link and phi (and m): that family is forced for every gene and the whole pipeline (no selection, no extra cost), e.g. ['logarithm'] for Hill functions; 'logarithm' is not a default candidate, as it matches the Herbach type of m = 1 on [0, Pbar] within 0.04-0.08
         self.herbach_threshold_sd = 1.0 # exact Herbach targets: the threshold s_ij of each edge is learned in the refinement of the network fits (Gaussian prior of this sd on log s_ij around the threshold s_j of the regulator, s_ij within [0.01, 2] x Pbar), a lower threshold lifting the repression bound -log(1 + (Pbar / s_ij)^m) of a fixed one; self-regulations keep theirs; None / 0: thresholds fixed at s_j. The approximate form keeps s_j (linear in theta, its threshold would mimic m)
         self.model_learning_herbach_form = ['approximate'] # with model_learning_grn: forms of the Herbach candidates, 'approximate' = linear in theta, phi(P) = Pbar h(P / s) / h(Pbar / s), h(x) = x^m / (1 + x^m) (theta times a Hill step: the contribution of Herbach et al. to first order in theta), or 'exact' = psi(t, P / s) = log((1 + e^t (P/s)^m) / (1 + (P/s)^m)), nonlinear in theta (theta Pbar = its effect at the high mode); the first form is the base form, with which m is selected in [model_learning_start, model_learning_freeze); with a second form, a form window of the same length follows, in which each target compares its base family (m*) with the second form at m* (and its neighbours with model_learning_form_neighbours) (BIC of the learned thresholds, model_learning_threshold_bic); the current family of each target sets sigma everywhere
-        self.herbach_threshold = [1/3, 2/3] # Herbach targets: threshold s_g of each regulator at the position x between the lowest and highest modes of its mixture kept, s_g = Pbar (lo + (1 - lo) x), lo = k_low / k_high: None = x of its central mode (with several, the one nearest to halfway), whose state then gives about half the effect (an intermediate state passed on to the targets), x = 0.5 with two modes (binary effect); a value in [0, 1] = that x for every gene (0.5: halfway between the low and high levels); [min, max] = the x of None clipped to [min, max]
+        self.herbach_threshold = 0.5 # Herbach targets: threshold s_g of each regulator at the position x between the lowest and highest modes of its mixture kept, s_g = Pbar (lo + (1 - lo) x), lo = k_low / k_high: None = x of its central mode (with several, the one nearest to halfway), whose state then gives about half the effect (an intermediate state passed on to the targets), x = 0.5 with two modes (binary effect); a value in [0, 1] = that x for every gene (0.5: halfway between the low and high levels); [min, max] = the x of None clipped to [min, max]
         self.model_learning_form_neighbours = False # with model_learning_grn, form window: the second Herbach form is tried at the m* of the target only (False) or also at the neighbours of m* in model_learning_herbach_m (True: up to two more fits per update)
         self.model_learning_herbach_m = [1, 2, 4] # with model_learning_grn: Hill coefficients m of the Herbach candidates (one candidate family each, m of the target selected with its family)
         self.model_learning_kappa = 0.1 # with model_learning_grn: kappa of every regulator (phi = log) relative to the protein level Pbar of its highest mode (scale_proteins); phi is normalised so that phi(Pbar) = Pbar
@@ -462,21 +551,20 @@ class NetworkModel:
         self.model_learning_score = 'marginal' # with model_learning_grn: score of the families on all the states (mean fit of each family; validation on the test set), 'marginal' = negative log-likelihood of the counts under the network prior on the levels, -log sum_l NB(x | k_l) p(l | sigma) (likelihood maximised by the EM), 'ce' = cross-entropy against the expected levels under the current posteriors (EM Q function; favours the current family through the cells whose counts do not discriminate the levels)
         self.sigma_spec_grn = None # with model_learning_grn: (G_tot, N_SPEC + G_tot) phi, link and Hill coefficient of each gene as a target, scale kappa, high-mode level and threshold as a regulator, thresholds of the edges (inference/sigma.py), set by the selection; None = all logistic
         # Chromatin: opening function of the regions (independent of the GRN sigma)
-        self.model_learning_chrom = False # True: the chromatin opening function sigma_c of each region follows sigma_spec_chrom (sigma.py, independent of the GRN sigma); False: logistic (default)
-        self.sigma_spec_chrom = None # with model_learning_chrom: (R, N_SPEC_CHROM) family of each region (sigma.py); None = all logistic
+        self.model_learning_chrom = True # multiome: the opening function sigma_c of each region is selected in fit_network as the GRN sigma (model_learning_grn): the candidates of model_learning_link x model_learning_phi linear in theta (Herbach of form 'approximate', Hill coefficients model_learning_herbach_m; regulators with the kappa, Pbar and thresholds of the GRN), every region of the start family of the GRN, selected per region (chromatin term of the transport, model_learning_margin at two consecutive selections) in a window of the length of the GRN one starting min_n_loops iterations after the introduction of the chromatin network; the chromatin network then stops only after it; kept in sigma_spec_chrom (simulations); False: logistic of a linear input
+        self.sigma_spec_chrom = None # with model_learning_chrom: families of the regions and their regulators (sigma.chrom_spec: rows r < R (phi, link, m), rows R + g (kappa, Pbar, threshold)), set by fit_network; None = all logistic of a linear input
 
         ## Refine: kinetic rates (and network) by the free-running fit of the simulation model (refine_network_degradations, inference/sde.py)
         self.traj_cell_types = None # Cell type of the real cell behind each trajectory state (set by fit_network)
         self.use_temporal_degradations = 1 # If so, compute temporal degradation rates for simulations ?
         self.degradation_rates_per_condition = True # with network conditions: network, d1, d0 / d1 and the scale of theta refined separately per condition (its samples and genes, its network as rappel; stored per sample); False: one shared fit from the mean network (forced True with select_genes_per_condition)
         self.fit_scale_theta = True # refine: scale of theta per target gene (and interval with use_temporal_degradations) learned in the free-running fit (within [1/5, 5]); False: scale 1
-        self.sde_unitary_for_protonly = True # refine with the protein-only PDMP (simulation_stochastic, not simulation_mrnas_direct) on proteins reconstructed with the mRNA (inference_mrnas_direct or mrna_bridge): True = unitary proteins (modes, literature d1_eff) and the network refitted on them, as the ODE; False = the proteins of fit_network rescaled to the protein-only model (one factor per gene), the network of fit_network in the same units (rows of the regulators x their factor; refitted with sde_refit_network)
-        self.sde_refit_network = False # refine with refine_theta_with_sde: True = network refitted (final = 1) on the reference proteins of the free-running fit (unitary or rescaled) before it; False = the network of fit_network (rows of the regulators rescaled with the proteins), refined in it
-        self.sde_free_theta = False # refine with refine_theta_with_sde: network and basal learned from scratch (start 0, every entry with its sign, no rappel; L1 on theta at the QUT), windows from the first observed time only over the whole time course (only the initial proteins are used): as if everything was learned from the output of infer_mixture
+        self.sde_refit_network = False # refine with refine_theta_with_sde: True = network refitted (final = 1) on the reference proteins of the free-running fit before it; False = the network of fit_network, refined in it (always refitted on the unitary proteins of the ODE and the protein-only PDMP with inference_mrnas_direct)
+        self.sde_free_theta = False # refine with refine_theta_with_sde: network and basal learned from scratch (start 0, every entry with its sign; no rappel; L1 on theta at the QUT), windows from the first observed time only over the whole time course (only the initial proteins are used): as if everything was learned from the output of infer_mixture
         self.sde_adaptive_lasso = False # with sde_free_theta: second pass, adaptive lasso (weights 1 / |theta| of the first pass, on its support) at its QUT per target, from the null model of that target given the first pass (its column of theta at 0, its basal refitted, its observations permuted)
         self.sde_qut_reps_adaptive = 10 # with sde_adaptive_lasso: replicates of the null models of the targets given the first pass (QUT of the second pass)
         self.sde_qut_cells = 512 # free-running fit with sde_free_theta: QUT on a fixed subsample of sde_qut_cells trajectories per window and observed cells per time, its level rescaled by sqrt(sde_qut_cells / n) (n the median number of observed cells per time); None = all cells
-        self.refine_theta_with_sde = True # refine: starting network = that of fit_network, refitted (final = 1) on the unitary trajectories on the modes when those are the reference proteins (ODE, and protein-only PDMP with proteins reconstructed with the mRNA); True = that network refined (support and signs kept) with d1, d0 / d1 and the scale of theta by the free-running fit of the simulation model (ODE / SDE) on the observed modes; False = that network fixed in that fit
+        self.refine_theta_with_sde = True # refine: starting network = that of fit_network, refitted (final = 1) on the unitary trajectories on the modes when those are the reference proteins and come from the mRNA bridges (ODE and protein-only PDMP with inference_mrnas_direct); True = that network refined (support and signs kept, self-regulations included; those of the chromatin network held: its anchor) with d1, d0 / d1 and the scale of theta by the free-running fit of the simulation model (ODE / SDE) on the observed modes; False = that network fixed in that fit
         self.min_ratio = 1.01 # lower bound of d0 / d1: bursting regime, imposed on the literature rates at the start of fit_network / infer_test (with a warning), then kept by the refine
         self.max_ratio = 50.0 # upper bound of d0 / d1 in the refine and the simulations: beyond, the simulations are nearly deterministic and only slower
         # Free-running fit (ODE / SDE)
@@ -491,6 +579,7 @@ class NetworkModel:
         self.sde_mode_cost = None # free-running fit: None = fit_ot_cost; 'ce' / 'ordinal' = entropic OT whose ground cost is the network cost of fit_network (cross-entropy, or ordinal with the central modes) between the simulated sigma and the observed modes; 'euclidean' = debiased Sinkhorn on the unit modes (simulated kon read on the grid of levels)
         self.sde_kon_weight = 1.0 # free-running fit: weight of the term on the modes, and of the cross-entropy of the initial states against their modes
         self.sde_mrna_weight = 0.1 # free-running fit with simulation_mrnas_direct: weight of the debiased Sinkhorn on the normalised mRNA (refinement: the modes dominate)
+        self.sde_chrom_weight = 1.0 # multiome, free-running fit: weight of the chromatin term (-log p(fragments of the observed cells | open probability of the simulated ones), in the transport of the modes), relative to the spread of the mode term at the start
         self.sde_protein_weight = 0.0 # free-running fit: weight of the debiased Sinkhorn between the simulated proteins and the reference proteins at each reached observed time (trajectories of fit_network, unitary proteins for the ODE, or observed proteins), per gene in units of their standard deviation, relative to the term on kon; 0: kon (and mRNA) only
         self.sde_bptt = 3 # with sde_free_theta (single window over the whole time course): truncated backpropagation, simulated states detached every sde_bptt intervals (None = through the whole window); never with the horizons of the pipeline (short windows from the reference proteins, whose late errors must reach the early dynamics)
         self.sde_n_sub = 10 # free-running fit: integration steps per interval
@@ -499,7 +588,7 @@ class NetworkModel:
         self.sde_windows = 10 # free-running fit: window starts drawn at each step (None = all; bounds the cost with many timepoints)
         self.sde_batch_size = 128 # free-running fit: trajectories per sample and window at each step (and observed cells per time)
         # Within the inference loop (refine_in_loop)
-        self.refine_in_loop = False # True: in fit_network, between the network fit and alpha, refine_in_loop_epochs steps of the free-running fit of refine_network_degradations on its longest windows (explicit mRNA with inference_mrnas_direct, mrna_bridge or simulation_mrnas_direct, else the model of the simulations: protein-only PDMP with simulation_stochastic, else ODE): constant d1 (d1_eff) and d0 / d1 (rappel sde_lambda_rates towards the literature), no scale, the network too with refine_theta_with_sde; the rates (converted to the full d0, d1) then drive the trajectories
+        self.refine_in_loop = False # True: in fit_network, between the network fit and alpha, refine_in_loop_epochs steps of the free-running fit of refine_network_degradations on its longest windows (explicit mRNA with inference_mrnas_direct or simulation_mrnas_direct, else the model of the simulations: protein-only PDMP with simulation_stochastic, else ODE): constant d1 (d1_eff) and d0 / d1 (rappel sde_lambda_rates towards the literature), no scale, the network too with refine_theta_with_sde; the rates (converted to the full d0, d1) then drive the trajectories
         self.refine_in_loop_start = 3 # with refine_in_loop: first iteration of the updates
         self.refine_in_loop_period = 3 # with refine_in_loop: iterations between two updates (the last cycle is completed before stopping)
         self.refine_in_loop_epochs = 10 # with refine_in_loop: optimizer steps at each update (windows of sde_max_horizon only)
@@ -508,15 +597,24 @@ class NetworkModel:
         ## Simulations
         self.simulation_stochastic = True # 1 if we simulate Bursty-like proteins, 0 if deterministic limit for proteins
         self.simulation_mrnas_direct = False  # True: the PDMP simulations carry explicit mRNA (mRNA bursts, proteins translated from them) and return mRNA counts; refine then fits d1 on mRNA-driven trajectories and d0 from d1_eff (protein-only fit on the modes). The ODE (simulation_stochastic = 0) stays on the proteins
+        self.atac = None  # multiome: ATAC data of the mixture (multiome.atac.AtacData), set by infer_mixture
+        self.chrom_mixture = None  # multiome: chromatin outputs of the mixture (chromatin_mixture.npz)
+        self.cell_gates = None  # multiome: (N_cells, G_tot) gate of the chromatin state of the joint basin (u, c) of each gene in each cell (1 without regions): the network costs compare sigma with u = RNA position / gate, weighted by the gate (gate x C(sigma, u))
+        self.cell_gates_soft = None  # multiome: expected gate under the joint posteriors (updated by the network in fit_network), used with one_hot_probas = False
+        self.joint_states = None  # multiome: joint states (u, c) of the genes with regions {g: multiome.joint_state}, basins by EMD under the masses pi_t(u) pi_t(c)
+        self.chrom_regions = None  # multiome: regions of the mixture (levels, eps, open posteriors post_c, capture) and their fragments Y, copies
+        self.chrom_net = None  # multiome: chromatin network along the final trajectories (multiome.chromatin_fit)
+        self.ref_network_chrom = None  # multiome: prior weights (G_tot, R) of the regulators on the regions of chrom_regions (ref_network_chrom.csv, as ref_network: |v| <= 1 weight, |v| > 1 sign forced); None = no prior
+        self.chrom_kbar_t = self.chrom_scale_t = None  # multiome: speeds and scales of Z_c per interval (refine SDE)
         self.chromatin = None  # Chromatin regions of the simulations: dict(w (G, R), basal_c (R,), inter_c (G, R), kbar_c (R,), optional k_close_const, c_levels, diploid, c0), see ChromatinModel; None = no region
 
         ## Gene selection (select_genes.py, select_genes = True): terminals + global network + prize-collecting Steiner selection
         self.num_max_genes = 100         # budget: number of selected genes (stimuli excluded)
         self.n_query_genes = 10          # at most this many genes of genes_queries (gene_lists sheet) (round robin over time/cell-type DE groups)
-        self.n_driver_genes = 10         # fate drivers of run_classical_OT (classical_OT/fate_drivers.csv) required in the selection (0 = none); n_query + n_driver + n_entropy < num_max_genes
+        self.n_driver_genes = 20         # fate drivers of run_classical_OT (classical_OT/fate_drivers.csv) required in the selection (0 = none); n_query + n_driver + n_entropy < num_max_genes
         self.entropy_preselection = True  # queries, fate drivers and network genes (Steiner paths, growth) kept only among the entropy candidates (n_top_entropy) and the perturbed genes
         self.n_entropy_genes = 30        # at least this many entropy genes (Gandrillon KD & MDE), same round robin; n_query + n_entropy < num_max_genes
-        self.n_top_entropy = 200         # top genes per transition for KD and for MDE (Gandrillon's TOP_N)
+        self.n_top_entropy = 300         # top genes per transition for KD and for MDE (Gandrillon's TOP_N)
         self.n_cells_entropy = 5000      # cells per timepoint for the BUB entropy (its matrices are (N+1)^2)
         self.n_hvg_selection = 5000      # highly variable genes forming the network universe (terminals always kept)
         self.network_method = 'otvelo_granger'  # global network: 'otvelo_granger', 'otvelo_corr', 'wot_granger' (through the run_classical_OT couplings), or <project>/network_methods/<name>.py
@@ -535,8 +633,10 @@ class NetworkModel:
         self.literature_weight = 1.0     # exponent on the data-calibrated literature likelihood ratio (0 = data only)
         self.min_entropy_change = 0.1    # variability floor of the selection: max BUB-entropy change between consecutive times (bits, Gandrillon MDE)
         self.min_nb_separation = 0.1    # ... and separation of the extreme NB modes at the mixture initialization (times / cell types, batch_size_mixture cells per time)
-        self.max_free_params = 10000     # change=1 with ref=1 and prior 0 (hard prior): gene budget set so that the literature prior leaves this many free network parameters
+        self.max_free_params = int(self.num_max_genes ** 2)     # change=1 with ref=1 and prior 0 (hard prior): gene budget set so that the literature prior leaves this many free network parameters
         self.literature_resources = 'extended'  # 'extended' (OmniPath, CollecTRI + PathwayExtra, KinaseExtra, LigRecExtra, DoRothEA A-D, TFtarget) or 'core' (OmniPath + CollecTRI)
+        self.signed_priors_from_link_signs = False  # multiome: signs of the TF-region links of the inputs (tf_peak_links: SCENIC+ cistromes, Dictys footprints...) used as signed priors (existence and sign constrained, value inferred) in ref_network_chrom (build_reference_network), for the links whose score reaches signed_priors_link_score_quantile within their method; links with force = True always; False: the links only allow their edges
+        self.signed_priors_link_score_quantile = 0.9  # with signed_priors_from_link_signs: quantile of the scores of its method a link must reach for its sign to be a signed prior
 
         ## Multi-sample integration of the mixture (obs['dataset_id']; no effect with a single sample)
         self.integrate_samples = False           # True: the counts of each sample are projected, mode by mode (level by level for more than two levels), on the mixture of the reference sample, whose parameters every sample takes; False: each sample keeps its own fit and raw counts
@@ -547,18 +647,19 @@ class NetworkModel:
         ## Proliferation
         self.simulate_with_proliferation = True # apply branching process in simulate_trajectories
         self.n_proliferation_markers = 10  # with protein_dilution or simulate_with_proliferation: genes always selected so that R(P) of the proliferation MLP can tell the proliferation states apart, half separating the labels of obs['cell_type_proliferation'], half predicting the prior net rate (non-redundant); 0 = none
+        self.n_death_markers = 5  # with protein_dilution or simulate_with_proliferation: genes of the death signature (get_proliferation_rates) always selected, those best predicting the death rate of the cells (obs['proliferation_death_rate'], else the signature score; non-redundant), so that the proliferation rates read some death genes; 0 = none
         self.match_kon_weight = 0.99  # nearest-state matching (re-assignment of alpha in fit_network and the test set, rates of the nearest trajectory states in the refine SDE and the simulations): weight of the L1 distance of the kon (forcing modes kon_beta; kon(P) of the simulated states against them), 1 - weight for the proteins, each brought to its median
-        self.proliferation_mlp = False  # True: ProliferationMLP R(u, P) trained in refine_network_degradations (infer_network_simul) on R_states, its net rate drives the branching and its birth head the dilution in the refine SDE and the simulations; False: no MLP, each simulated cell takes at the start of each interval the rates of the nearest trajectory state of its sample (_nearest_states: observed states of the same time in the refine SDE, of the nearest end of the inference interval in the simulations, of the nearest observed time of the sample when it is not observed there; match_distance of the kon of the simulated state at the stimulus of its time against the forcing modes kon_beta): birth of the dilution (mean of its two ends) and net growth of that trajectory over the interval (R_states; birth - death without interval), both corrected by the effects of the difference between the simulated stimulus and that of the interval of the state
+        self.proliferation_mlp = False  # True: ProliferationMLP R(u, P) (P: proteins of the genes of the proliferation rates, var['growth_gene'] of select_genes) trained in refine_network_degradations (infer_network_simul) on R_states, its net rate drives the branching and its birth head the dilution in the refine SDE and the simulations; False: no MLP, each simulated cell takes at the start of each interval the rates of the nearest trajectory state of its sample (_nearest_states: observed states of the same time in the refine SDE, of the nearest end of the inference interval in the simulations, of the nearest observed time of the sample when it is not observed there; match_distance of the kon of the simulated state at the stimulus of its time against the forcing modes kon_beta, on the genes of the proliferation rates): birth of the dilution (mean of its two ends) and net growth of that trajectory over the interval (R_states; birth - death without interval), both corrected by the effects of the difference between the simulated stimulus and that of the interval of the state
         self.ProliferationMLP_per_condition = True  # with network conditions: one proliferation MLP per condition (its samples and genes); False: one shared MLP (forced True with select_genes_per_condition)
         self.protein_dilution = True             # proteins diluted at the birth rate b of each cell: dP/dt = d1 u - (d1 + b) P (obs['proliferation_birth_rate']; independent of simulate_with_proliferation)
-        self.mrna_dilution = False               # with protein_dilution: mRNA relaxing at d0 + b (same b), the observed levels (kz, modes) unchanged (burst rate kz (d0 + b)): mRNA bridges, mRNA memory, explicit mRNA of the refine (sde2) and of the simulations (simulation_mrnas_direct); d0 = literature rate minus the growth of its source cell lines (uns['degradation_rates']['mrna_growth_rate'])
+        self.mrna_dilution = False               # with protein_dilution: mRNA relaxing at d0 + b (same b), the observed levels (kz, modes) unchanged (burst rate kz (d0 + b)): mRNA bridges, explicit mRNA of the refine (sde2) and of the simulations (simulation_mrnas_direct); d0 = literature rate minus the growth of its source cell lines (uns['degradation_rates']['mrna_growth_rate'])
         self.depth_growth_share = 0.0            # with protein_dilution and depth factors: share rho in [0, 1] of the association log s_i = log tau_i + beta b_i of the depth factors with the birth rate (beta: estimate_cell_depth, within (sample, time) groups) attributed to the mRNA content of growing cells (a per-cell s0): proteins synthesised at g = exp(rho beta b) times the reference (g = 1 at b = 0, s1 per gene unchanged; the mixture and the mRNA keep s_i), in the trajectories, the refine and the simulations; 0 = none
         self.sde_learn_proliferation = True      # with proliferation_mlp: the birth and death heads of the ProliferationMLP (pretrained on the trajectory states) learned in the refine SDE, with the network and kinetics: its net rate b - delta weights the branching windows (gradient through the transport plans of the modes) and its birth dilutes the simulated proteins, anchored on its pretraining loss; False: pretrained only
         self.sde_proliferation_anchor = 0.01     # weight of that anchor, relative to the term on the modes (a mean per cell): squared errors of the log mass gain of each trajectory state over its interval (net growth R_states along its path) and of the population growth per interval (x 10), and relative squared errors of the prior birth and death of the states; synthetic test (two states, 50/50 -> 70/30 in 24 h): 0.01 recovers ~85 % of the growth difference, 0.1 ~10 %; the mean level stays that of the anchor (the modes only see relative growth)
         self.prolif_uses_stimulus = True         # inference stimuli are inputs of the ProliferationMLP, R(u, P): it learns their effects on the rates (RATEk of perturbation_inference, included in the targets), the simulations feeding it their schedule; False: those effects are averaged out (no effect if the stimulus is constant over the intervals)
-        self.prot_factor = None                  # (G_tot,) proteins of fit_network rescaled to the protein-only model in refine_network_degradations (sde_unitary_for_protonly = False): units of the refined network, not a parameter; the simulations and the proliferation MLP divide them by it (None: 1)
+        self.prot_ref = None                     # (T N, G_tot) unitary reference proteins of the refine SDE (ODE; protein-only PDMP with inference_mrnas_direct): those of the simulations (starts, nearest states) and of the proliferation MLP; None: the fit_network proteins
         self.prolif_network = None               # ProliferationMLP trained in refine_network_degradations (proliferation_mlp, with simulate_with_proliferation or protein_dilution), not a parameter
-        self.use_recomputed_proliferation = False # after the growth pass: net growth of the trajectory states (R_states) = R_opt of the growth pass (True) or the prior rates of their real cells over the interval (False, data_R_prior.npy): proliferation MLP, birth / death of the states (dilution), branching of the simulations, test set and report; R_opt is then never used
+        self.use_recomputed_proliferation = True # after the growth pass: net growth of the trajectory states (R_states) = R_opt of the growth pass (True) or the prior rates of their real cells over the interval (False, data_R_prior.npy): proliferation MLP, birth / death of the states (dilution), branching of the simulations, test set and report; R_opt is then never used
         self.R_prior = None                      # prior net rate of each trajectory state (interval rate of its real cell, same layout as R_opt)
         self.R_opt = None                        # net growth rate of each trajectory state over the next interval (NaN from the last observed time of its sample, 0 before its first), from the final growth OT pass
         self.R_states = None                     # net growth of the trajectory states used after the growth pass: R_opt with use_recomputed_proliferation, else R_prior (set by fit_network, loaded by the scripts with load_state_growth)
@@ -639,6 +740,13 @@ class NetworkModel:
         if verb and self.gene_mask is not None:
             print("[CardamomOT] Genes per condition: active genes per sample "
                   f"{(self.gene_mask[:, self.n_stimuli:]).sum(axis=1).tolist()} of {self.gene_mask.shape[1] - self.n_stimuli}")
+        # Genes read by the proliferation rates (var['growth_gene'] of select_genes): None = every gene
+        var = getattr(adata, 'var', None)
+        g = None if var is None or 'growth_gene' not in var else np.flatnonzero(var['growth_gene'].to_numpy(dtype=bool))
+        self.growth_cols = g if g is not None and len(g) else None
+        if verb and var is not None and 'growth_gene' in var:
+            print(f"[CardamomOT] Proliferation rates read {len(g)} genes (var['growth_gene']): "
+                  + (', '.join(map(str, np.asarray(adata.var_names)[g])) if len(g) else 'none listed, every gene used'))
         return self.gene_mask
 
     def active_genes(self, s_idx):
@@ -979,8 +1087,9 @@ class NetworkModel:
         Transition rate matrices {'default': DataFrame or None, dataset_id: DataFrame} (inputs.load_transition_rates):
         each matrix must hold every cell type of the grouping (else it is ignored with a warning, the sample then
         takes the default matrix, or no transition constraint without one). All matrices are aligned on the sorted
-        cell types. transition_effects (TRANSk): matrices of the effects of each inference stimulus, added to the
-        rates of a sample (0 without them) in proportion to its schedule (_transition_matrix).
+        cell types. An empty rate (NaN) is unknown: the split of its source type is left free in the OT
+        (inference.transition_constraint). transition_effects (TRANSk): matrices of the effects of each inference
+        stimulus, added to the rates of a sample (0 without them) in proportion to its schedule (_transition_matrix).
         """
         ct_col = resolve_cell_type_obs(data, 'transition')
         if ct_col is None:
@@ -1000,7 +1109,9 @@ class NetworkModel:
                 print(f"Warning: cell type(s) {missing} of adata.obs['{ct_col}'] not found in the transition_rates of "
                       f"{'the default' if name == 'default' else 'sample ' + str(name)}: ignored")
                 continue
-            mats[name] = np.clip(df.loc[labels, labels].to_numpy().astype(float), 0.0, None)
+            M = np.clip(df.loc[labels, labels].to_numpy().astype(float), 0.0, None)   # NaN kept: unknown rate
+            np.fill_diagonal(M, 0.0)   # diagonal ignored (an empty one does not free its type)
+            mats[name] = M
         present = {str(s) for s in (data.obs['dataset_id'].astype(str).unique() if 'dataset_id' in data.obs else [])}
         absent = sorted(set(mats) - {'default'} - present)
         if absent:
@@ -1143,39 +1254,57 @@ class NetworkModel:
         transits = []
         c = np.ones(G_tot)
         n_components = 0
-        max_levels = int(self.max_grid_levels)
-        # Modes before the grids: the masses of the mean-preserving assignment only serve the hard EM (the grids have theirs)
-        em_kw = dict(max_iter_em=int(self.max_iter_softEM or 0), hard_em=self.hard_em,
-                     preserve_mean_values=self.preserve_mean_values if self.hard_em else 0,
-                     mean_forcing_em=self.mean_forcing_em if self.hard_em else 1.0, depth_model=self.depth_model,
-                     dispersion_max=self.dispersion_max)
-        kinetics = NegativeBinomialMixtureEM(min_components=2, max_components=2, **em_kw)
-        kinetics_K = {K: NegativeBinomialMixtureEM(min_components=K, max_components=K, **em_kw)
-                      for K in range(3, max_levels + 1)}
-        # One mode: always its maximum likelihood (the initialization alone would keep the lowest mode of the groups)
-        single = NegativeBinomialMixtureEM(min_components=1, max_components=1,
-                                           **dict(em_kw, max_iter_em=max(int(self.max_iter_softEM or 0), 100)))
+        max_levels = max(int(self.max_grid_levels), 2)
+        times_all = np.unique(vect_t)
         wpt = self.criterion_weights_per_time
         free_mid = self.mixture_central_position is None
         n_tr = max(int(self.mixture_transit_nodes or 0), 0)
+        # Multiome: genes with peaks get the joint grids of their RNA and ATAC (CardamomOT/multiome): two modes of
+        # sigma, or three with a central one (max_grid_levels >= 3), the other intermediate stable levels from the
+        # chromatin, transitions in every fit; their peaks grouped into chromatin modules (two layers)
+        atac = self.atac
+        n_genes_of, same_set = None, set()  # multiome: genes of each peak (a shared peak alone stays binary)
+        if atac is not None:
+            n_genes_of = atac.genes_of_peaks()
+            sets = [frozenset(int(i) for i in idx_r) for idx_r, _w in atac.regions.values()]
+            same_set = {k for k in sets if sets.count(k) > 1}  # peak sets of several genes: one binary module
+        mo_kw = dict(seuil=self.seuil, c_max=self.dispersion_max, max_chrom=int(self.max_chrom_levels),
+                     max_states=int(self.max_chrom_states), copies=int(self.atac_copies), eps_max=self.atac_eps_max,
+                     eps_count=float(self.atac_eps_prior_count or 0), n_transit=n_tr,
+                     weights_per_time=wpt, max_grid=int(self.max_grid_levels),
+                     criterion=self.mixture_selection_criterion,
+                     mid=None if free_mid else float(np.ravel(self.mixture_central_position)[0]),
+                     max_regions=int(self.max_regions_per_gene), max_modules=int(self.max_modules_per_gene),
+                     estimate_g0=bool(self.estimate_gate_offset))
 
         def run_main_loop_for_gene(g):
             if verb: print("Calibrating gene", g)
             x = data_rna[:, g]
-            fit_kw = dict(vect_t=vect_t, vect_celltypes=strata, seuil=self.seuil, s=depth,
-                          batch_size_mixture=self.batch_size_mixture, strata=strata)
-            # Number of modes (stable states), NB alone, by mixture_criterion on the soft likelihood: one mode against more
-            # by BIC, then 2..max_grid_levels by mixture_selection_criterion (ICL: stringent on the plateaus); at that
-            # number, the transitions between adjacent modes (mixture_transit_nodes) kept by mixture_transit_selection. Each number of modes
-            # fitted by fit_grid_mixture from the modes of the initialization (+ CEM + soft EM) and from percentiles of the
-            # non-zero counts (best likelihood kept), the central modes at learned positions
-            model = kinetics.fit(x, **fit_kw)
+            # Number of modes (stable states) chosen with the transitions, by mixture_criterion on the soft likelihood: each
+            # number of modes with its transitions (mixture_transit_nodes, free in the criteria), so that late mRNA is not
+            # read as a central mode; with central modes, one transition from the lowest to the
+            # highest mode (span 'extremes'), so that a central mode is an accumulation on top of that continuum, not a
+            # way of making the transitions asymmetric; one mode against two by BIC, then 2..max_grid_levels by
+            # mixture_selection_criterion; the modes chosen, their transitions freed per interval (span 'adjacent'). Each
+            # number of modes fitted by fit_grid_mixture from the modes of the initialization (initial_modes) and from
+            # percentiles of the non-zero counts (best likelihood kept), the central modes at learned positions
+            xi = np.asarray(x).astype(int)
             modes = {}  # number of modes -> (levels, c, weights, posteriors, transition levels)
-            score = lambda f, crit='bic': mixture_criterion(x, vect_t, f[0], f[1], f[2], s=depth, criterion=crit,
-                                                            weights_per_time=wpt, transit=f[4], free_mid=free_mid)[0]
-            mean_max = None
-            if model['n_components'] >= 2:
-                ks2, c2 = np.sort(model['ks']), model['c']
+            score = lambda f, crit='bic', span='adjacent': mixture_criterion(
+                x, vect_t, f[0], f[1], f[2], s=depth, criterion=crit, weights_per_time=wpt, transit=f[4],
+                free_mid=free_mid, span=span)[0]
+            span_of = {}  # number of modes -> span of its transitions
+            mean_max, starts_of = None, None
+            if xi.min() == xi.max():  # constant gene: one mode at its value (no kon information)
+                single_fit = lambda: (max(float(xi[0]), self.seuil), 1.0)
+            else:
+                cells = initialisation_cells(vect_t, self.batch_size_mixture, strata)  # at most batch_size_mixture per time
+                sub = lambda v: None if v is None else np.asarray(v)[cells]
+                init = initial_modes(xi[cells], vect_t[cells], range(2, max_levels + 1), sub(strata), self.seuil,
+                                     sub(depth), self.dispersion_max)
+                # One mode: its maximum likelihood (the initialization would keep the lowest mode of the groups)
+                single_fit = lambda: single_mode(xi[cells], self.seuil, sub(depth), self.dispersion_max)
+                ks2, c2 = init[2]
                 starts = [(ks2[0], ks2[-1])]
                 pct = float(self.mixture_min_percentage or 0)
                 xs = x if depth is None else x / np.asarray(depth, dtype=float)
@@ -1185,56 +1314,97 @@ class NetworkModel:
                     if q_hi > q_lo:  # shapes of NB means q (mean k / c at the reference depth)
                         starts.append((max(q_lo * c2, self.seuil), q_hi * c2))
                     mean_max = high_mode_bound(xs, vect_t, pct)  # the high mode is not the tail of the counts
+
+                def starts_of(K):
+                    """Starts (k_low, k_high, c, central positions) of the grid of K modes."""
+                    if K == 2:
+                        return [(k_lo, k_hi, c2, 0.5) for k_lo, k_hi in starts]
+                    ksK, cK = init[K]
+                    return ([(ksK[0], ksK[-1], cK, (ksK[1:-1] - ksK[0]) / max(ksK[-1] - ksK[0], EPS))]
+                            + [(k_lo, k_hi, c2, central_starts((), K)) for k_lo, k_hi in starts[1:]])
+            if atac is not None and g in atac.regions:  # multiome: joint grids of the RNA and of the gene's modules
+                from ..multiome.mixture import fit_gene_multiome, joint_state
+                Yg, wg, idx = atac.gene(g)
+                ks, c, pi, proba, transit, chrom = fit_gene_multiome(
+                    x, Yg, atac.q, wg, vect_t, depth, starts_of, single_fit,
+                    mean_max=mean_max,
+                    eps_prior=None if atac.eps_prior is None else atac.eps_prior[idx],
+                    min_components=min_components, binary=n_genes_of[np.asarray(idx, dtype=int)] > 1,
+                    shared_set=frozenset(int(i) for i in idx) in same_set, **mo_kw)
+                # Joint basins (u, c): EMD of the joint posteriors under the masses pi_t(u) pi_t(c); the modules get
+                # their global indices in collect_chromatin
+                chrom['peaks'] = np.asarray(idx, dtype=int)
+                chrom['regions'] = np.arange(len(chrom['members']))
+                basins_g, chrom['basin_c'], chrom['basin_u'] = self._joint_basins(joint_state(chrom), vect_t)
+                return ks, c, proba, basins_g, pi, transit, chrom
+            def grid_from(fit, K, span):
+                """Grid of K modes with the transitions (span), from the modes of fit."""
+                main = fit[0][::int(fit[4] or 0) + 1]  # modes without the transition levels
+                return fit_grid_mixture(x, vect_t, main[0], main[-1], fit[1], s=depth, seuil=self.seuil, n_grid=K,
+                                        c_max=self.dispersion_max, n_transit=n_tr,
+                                        mid=(main[1:-1] - main[0]) / (main[-1] - main[0]), mean_max=mean_max,
+                                        free_mid=free_mid, span=span)
+
+            def with_transits(fit, K):
+                """The grid of K modes fit with the transitions (from its fit); fit if they cannot be fitted or end
+                below it in likelihood (nested: with transitions it should be at least as good)."""
+                if fit is None or K < 2 or not n_tr:
+                    return fit
+                span = 'extremes' if K > 2 else 'adjacent'
+                grid = grid_from(fit, K, span)
+                if grid is None or score(grid, 'loglik', span) > score(fit, 'loglik'):
+                    return fit
+                span_of[K] = span
+                return grid
+
+            if starts_of is not None:
                 best_of = lambda K, sts: self._best_grid(x, vect_t, depth, K, sts, mean_max)
                 if min_components <= 2:
-                    best2 = best_of(2, [(k_lo, k_hi, c2, 0.5) for k_lo, k_hi in starts])
+                    best2 = best_of(2, starts_of(2))
                     if best2 is not None:
-                        modes[2] = best2
+                        modes[2] = with_transits(best2, 2)
                 for K in range(3, max_levels + 1):
-                    mK = kinetics_K[K].fit(x, **fit_kw)
-                    even = central_starts((), K)
-                    startsK = [(k_lo, k_hi, c2, even) for k_lo, k_hi in starts[1:]]
-                    if mK['n_components'] == K:
-                        ksK = np.sort(mK['ks'])
-                        startsK.insert(0, (ksK[0], ksK[-1], mK['c'], (ksK[1:-1] - ksK[0]) / max(ksK[-1] - ksK[0], EPS)))
-                    else:
-                        startsK.insert(0, (ks2[0], ks2[-1], c2, even))
-                    bestK = best_of(K, startsK)
+                    bestK = best_of(K, starts_of(K))
                     if bestK is not None:
-                        modes[K] = bestK
-                if not modes and min_components <= 2:
-                    modes[2] = (ks2, c2, model['pi'], model['resp'], 0)
+                        modes[K] = with_transits(bestK, K)
+                if not modes and min_components <= 2:  # no grid could be fitted: the modes of the initialization
+                    resp2 = predict_resp(x, ks2, c2, s=depth)[0]
+                    modes[2] = (ks2, c2, {t: resp2[vect_t == t].mean(axis=0) for t in times_all}, resp2, 0)
             if min_components <= 1 or not modes:
-                m1 = model if model['n_components'] < 2 else single.fit(x, **fit_kw)
-                modes[1] = (np.sort(m1['ks']), m1['c'], m1['pi'], m1['resp'], 0)
+                k1, c1 = single_fit()
+                modes[1] = (np.array([k1]), c1, {t: np.ones(1) for t in times_all}, np.ones((len(x), 1)), 0)
             several = [k for k in modes if k > 1]
-            if not several or (1 in modes and score(modes[1]) <= min(score(modes[k]) for k in several)):
+            first = 2 if 2 in modes else (min(several) if several else None)  # one mode against two, by BIC
+            sc = lambda k, crit='bic': score(modes[k], crit, span_of.get(k, 'adjacent'))
+            if first is None or (1 in modes and sc(1) <= sc(first)):
                 K = min(modes)
             else:
-                K = min(several, key=lambda k: score(modes[k], self.mixture_selection_criterion))
+                K = min(several, key=lambda k: sc(k, self.mixture_selection_criterion))
             best = modes[K]
-            if K >= 2 and n_tr:  # the transitions between the modes, from their fit
-                lv = best[0]
-                grid = fit_grid_mixture(x, vect_t, lv[0], lv[-1], best[1], s=depth, seuil=self.seuil, n_grid=K,
-                                        c_max=self.dispersion_max, n_transit=n_tr,
-                                        mid=(lv[1:-1] - lv[0]) / (lv[-1] - lv[0]), mean_max=mean_max, free_mid=free_mid)
-                crit_tr = 'loglik' if self.mixture_transit_selection == 'likelihood' else 'bic'
-                if grid is not None and score(grid, crit_tr) < score(best, crit_tr):
-                    best = grid
+            if span_of.get(K) == 'extremes':  # number of modes chosen: transitions freed per interval
+                free = grid_from(best, K, 'adjacent')
+                if free is not None and score(free, 'loglik') <= sc(K, 'loglik'):
+                    best = free
             ks, c, pi, proba, transit = best
             # Initial basins: EMD of the mixture posteriors under the masses of the modes and transitions
             return ks, c, proba, self._basins_from_posteriors(proba, vect_t, pi,
-                                                              groups=self._level_groups(len(ks), transit)), pi, transit
+                                                              groups=self._level_groups(len(ks), transit)), pi, transit, None
 
         results = Parallel(n_jobs=-1)(
         delayed(seeded_call)(task_seed(self.seed, 1, g), run_main_loop_for_gene, g) for g in range(ns, G_tot)
         )
 
+        chroms = {}  # multiome: chromatin results of the genes with regions
         for idx, g in enumerate(range(ns, G_tot)):
 
-            kg, cg, probag, basinsg, pi_initg, transit_g = results[idx]  # rate c within dispersion_max (capped while fitting)
+            kg, cg, probag, basinsg, pi_initg, transit_g, chrom_g = results[idx]  # rate c within dispersion_max (capped while fitting)
+            if chrom_g is not None:
+                chroms[g] = chrom_g
             frequency_modes_smooth[:, g] = kg[basinsg]
-            if verb and g - ns < len(gene_names): print('Gene {}-{} calibrated...'.format(g, gene_names[g - ns]), kg, cg)
+            if verb and g - ns < len(gene_names):
+                chrom_lv = '' if chrom_g is None else \
+                    ' chromatin = ' + ' '.join(str(np.round(np.asarray(lv, dtype=float), 3)) for lv in chrom_g['levels'])
+                print(f'Gene {g}-{gene_names[g - ns]} calibrated... modes = {kg} dispersion = {cg}{chrom_lv}')
             if len(kg) > n_components:
                 n_components = len(kg)
             ks.append(kg)
@@ -1243,6 +1413,17 @@ class NetworkModel:
             c[g] = cg
             pi_init.append(pi_initg)
             transits.append(transit_g)
+        self.chrom_mixture = None
+        self.set_joint_states(None, N_cells, G_tot)
+        if atac is not None:
+            from ..multiome.mixture import collect_chromatin, joint_state
+            self.chrom_mixture = collect_chromatin(chroms, atac, vect_t)
+            for g in self._shared_basins(chroms, self.chrom_mixture['post_c'], self.chrom_mixture['shared'], vect_t,
+                                         verb=verb):  # basins of the RNA grid seen alone
+                b = np.asarray(chroms[g]['view'])[chroms[g]['basin_u'], chroms[g]['basin_c']]
+                basins_genes[g - ns] = b
+                frequency_modes_smooth[:, g] = ks[g - ns][b]
+            self.set_joint_states({g: joint_state(ch) for g, ch in chroms.items()}, N_cells, G_tot)
 
         n_components = max(n_components, min_components)  # same number of mode rows whatever the genes kept
         self.a = np.zeros((n_components+1, G_tot)) + self.seuil / 10
@@ -1320,7 +1501,7 @@ class NetworkModel:
                     time_key='time', kov_cell_mask=None):
         """
         Fit the mixture model parameters to the data: from min_components (None: min_mixture_components) to
-        max_grid_levels modes (initialised by the CEM + soft EM) and the transitions between them (core_binarization).
+        max_grid_levels modes (initial_modes) and the transitions between them (core_binarization).
         """
         min_components = self.min_mixture_components if min_components is None else min_components
         set_depth_model(self.depth_model)
@@ -1341,11 +1522,74 @@ class NetworkModel:
         self.modes = frequency_modes_smooth
         self.proba_init = frequency_proba_init
         self.basins = frequency_basins
+        if getattr(self, 'atac', None) is not None and self.chrom_mixture is not None:  # multiome: mRNA clock
+            self.chrom_mixture['clock_rho'], self.chrom_mixture['clock_kbar'] = self._clock_speeds_mixture(
+                data, data_rna, vect_t, verb=verb)
+
+    def _clock_speeds_mixture(self, data, data_rna, vect_t, verb=True):
+        """mRNA clock of the binary regions of the mixture (multiome.chromatin_fit.mrna_clock_rho, clock_speeds), one
+        column per link gene - region: rho from the counts of the gene at the reference depth, its top and bottom
+        basins (modes of the cells, gate between them from the RNA levels of the joint states: k_low + dk gate) and the
+        weight of the region in its gate (regions of a gene regressed jointly), and the speed kbar = d0 (1 / rho - 1)
+        with the d0 of the gene (var['d0'] of the data, the turnover of the literature, else self.d); per region the
+        mean over its genes (a shared region: several). NaN for the other regions and those without variability
+        (chrom_min_level_fraction), and for the speeds without d0."""
+        from ..multiome.chromatin_fit import mrna_clock_rho, clock_speeds
+        from ..multiome import chromatin_regions
+        cr = chromatin_regions(self)
+        genes, regs = np.asarray(cr['link_gene'], dtype=int), np.asarray(cr['link_region'], dtype=int)
+        cols = self.n_stimuli + genes  # one column per link
+        depth = self._depth_factors(data)
+        x = np.asarray(data_rna, dtype=float)[:, cols]
+        if depth is not None:
+            x = x / np.asarray(depth, dtype=float)[:, None]
+        md = np.asarray(self.modes, dtype=float)[:, cols]
+        top, bottom = md >= md.max(axis=0) - 1e-12, md <= md.min(axis=0) + 1e-12
+        gate_span = np.ones(len(cols))  # gate between the top and bottom basins: RNA level of their joint basins
+        for k, g in enumerate(cols):
+            J = (self.joint_states or {}).get(int(g))
+            if J is None or J.get('basin_c') is None:
+                continue
+            rna = np.asarray(J['rna'], dtype=float)
+            lvl = rna[np.asarray(J['basin_u'], dtype=int), np.asarray(J['basin_c'], dtype=int)]
+            lo, hi = float(rna.min()), float(rna.max())
+            if hi > lo:
+                gate_span[k] = (lvl[top[:, k]].mean() - lvl[bottom[:, k]].mean()) / (hi - lo)
+        p_open = np.asarray(cr['post_c'][:, :, 1], dtype=float)  # binary regions with variability (_chrom_constant)
+        varying = (np.sum(np.isfinite(cr['levels']), axis=1) == 2) & (np.minimum(
+            np.mean(p_open > 0.5, axis=0), np.mean(p_open < 0.5, axis=0)) >= float(self.chrom_min_level_fraction))
+        from ..multiome.mixture import with_fragments
+        from ..multiome.modules import members_of
+        crf = with_fragments(cr, self.atac)
+        L0, L1 = members_of(crf).likelihoods(crf['Ym'], crf['capture'])  # fragments alone, closed / open
+        rho_l = mrna_clock_rho(L0[:, regs], L1[:, regs], x, top, bottom, vect_t, w=cr['link_w'], gene=genes,
+                               varying=varying[regs], gate_span=gate_span)
+        var = data.var if hasattr(data, 'obs') else None  # AnnData (numpy arrays have a var method)
+        if var is not None and 'd0' in var:
+            d0 = np.asarray(var['d0'].values, dtype=float)[genes]
+        elif self.d is not None:
+            d0 = np.asarray(self.d, dtype=float)[0, cols]
+        else:
+            d0 = np.full(len(rho_l), np.nan)
+        kbar_l = clock_speeds(rho_l, d0)
+        R = len(cr['levels'])
+        rho, kbar = np.full(R, np.nan), np.full(R, np.nan)
+        for r in range(R):  # mean over the genes of the region
+            k = np.flatnonzero((regs == r) & np.isfinite(rho_l))
+            if len(k):
+                rho[r] = float(np.mean(rho_l[k]))
+                kb = kbar_l[k][np.isfinite(kbar_l[k])]
+                kbar[r] = float(np.mean(kb)) if len(kb) else np.nan
+        if verb:
+            print("[multiome] speeds of the regions from the mRNA clock (rho = d0 / (d0 + kbar)): " + ', '.join(
+                f"region {r} {kbar[r]:.3g} ({rho[r]:.2f})" for r in np.flatnonzero(np.isfinite(rho))))
+        return rho, kbar
 
     def _chromatin_model(self, G_tot):
-        """ChromatinModel of self.chromatin (template of every simulated cell, levels at c0), None without regions.
-        Default c0: regions open by default (basal_c > 0) at their top level, others closed."""
-        par = self.chromatin
+        """ChromatinModel of self.chromatin (template of every simulated cell, levels at c0), else of the inferred
+        chromatin network (_inferred_chromatin); None without regions. Default c0: regions open by default (basal_c > 0)
+        at their top level, others closed."""
+        par = self.chromatin if self.chromatin is not None else self._inferred_chromatin(G_tot)
         if par is None:
             return None
         par = dict(par)
@@ -1357,9 +1601,67 @@ class NetworkModel:
         c0 = par.get('c0')
         if c0 is None:
             c0 = np.where(np.asarray(par['basal_c']) > 0, 10 ** 6, 0)
+        # Families of the regions: those given with them, else those of the fit when they are its regions
+        spec_c = par.get('spec_c', self._spec_chrom())
+        if spec_c is not None and np.shape(spec_c)[0] not in (w.shape[1], w.shape[1] + G_tot):
+            print("[CardamomOT] Warning: the families of the chromatin opening function do not match the regions of "
+                  "the simulations: logistic of a linear input")
+            spec_c = None
         return ChromatinModel(w, par['basal_c'], par['inter_c'], par['kbar_c'], c_levels=par.get('c_levels'),
                               k_close_const=par.get('k_close_const'), diploid=bool(par.get('diploid', False)),
-                              c0=np.asarray(c0).astype(np.int64), spec_c=self._spec_chrom())
+                              c0=np.asarray(c0).astype(np.int64), spec_c=spec_c, g0=par.get('g0'))
+
+    def _inferred_chromatin(self, G_tot):
+        """Chromatin of the simulations from the inferred network (chrom_net, multiome; as self.chromatin): regions of the
+        mixture with their weights and the gate offsets g0 of their genes, regulators, basals and speeds (the regions
+        out of the network never jump: speed 0),
+        their families; 'inferred' marks it (speeds and scales per interval, initial levels from the real cells). None
+        without a fitted chromatin network."""
+        net, cr = getattr(self, 'chrom_net', None), self.chrom_regions
+        if net is None or cr is None or not np.any(net.get('fitted', False)) or net.get('initial'):
+            return None
+        ns, R = self.n_stimuli, len(cr['levels'])
+        fit = np.zeros(R, bool)
+        fit[self._chrom_binary()] = True
+        fit &= np.asarray(net['fitted'], dtype=bool)
+        from ..multiome.mixture import gate_matrix
+        w, g0 = gate_matrix(cr, G_tot, ns)
+        return dict(w=w, g0=g0, basal_c=np.where(fit, np.nan_to_num(net['basal_c']), 0.0),
+                    inter_c=np.where(fit[None, :], np.nan_to_num(net['inter_c']), 0.0),
+                    kbar_c=np.where(fit, np.nan_to_num(net['kbar']), 0.0), c_levels=np.asarray(cr['levels'], float),
+                    spec_c=net.get('spec_c'), c0=0, inferred=True)
+
+    def _chrom_interval(self, chrom0, cnt):
+        """Chromatin template of the simulated interval cnt: the inferred network with its speeds chrom_kbar_t and the
+        scales chrom_scale_t of that interval (refine), else chrom0 unchanged."""
+        kt, st = getattr(self, 'chrom_kbar_t', None), getattr(self, 'chrom_scale_t', None)
+        if chrom0 is None or self.chromatin is not None or kt is None:
+            return chrom0
+        i = min(int(cnt), len(kt) - 1)
+        ch = copy.copy(chrom0)
+        fit = chrom0.kbar_c > 0
+        ch.kbar_c = np.where(fit, np.nan_to_num(np.asarray(kt[i], dtype=float)), 0.0)
+        sc = np.ones(ch.R) if st is None else np.asarray(st[i], dtype=float)
+        ch.basal_c, ch.inter_c = chrom0.basal_c * sc, np.ascontiguousarray(chrom0.inter_c * sc[None, :])
+        ch.region_bound = ch._region_bound()
+        return ch
+
+    def _initial_chrom_levels(self, lvl, starts, N, seed):
+        """Initial chromatin levels (rows, A, R) of the simulated cells of the inferred chromatin: drawn from the
+        posteriors of the levels of the real cell of each start state (their mean at that time without one)."""
+        ri_all = getattr(self, 'traj_real_idx', None)
+        post = np.asarray(self.chrom_regions['post_c'], dtype=float)
+        rng = np.random.default_rng(seed)
+        for dst, src, _, _ in starts:
+            ri = None if ri_all is None else np.asarray(ri_all[src:src + N], dtype=int)
+            if ri is not None and len(ri) and ri.max() >= len(post):  # real cells of another set (test): no posteriors
+                ri = None
+            P = post.mean(axis=0)[None].repeat(N, axis=0) if ri is None else \
+                np.where((ri >= 0)[:, None, None], post[np.maximum(ri, 0)], post.mean(axis=0)[None])
+            P = np.nan_to_num(P) / np.maximum(np.nan_to_num(P).sum(axis=2, keepdims=True), 1e-300)
+            u = rng.random((N, lvl.shape[1], P.shape[1]))
+            lvl[dst:dst + N] = (u[..., None] > np.cumsum(P, axis=2)[:, None]).sum(axis=-1)
+        return lvl
 
     def _mixture_terms(self):
         """
@@ -1543,17 +1845,24 @@ class NetworkModel:
 
     def _refine_max_bound(self, n_iter):
         """Bound of the refinement corrections in the loops: refine_max_bound with the relaxed refinement
-        (network_relaxed), max_bound with the adaptive lasso (n_iter: iteration of the loop, unused by this rule)."""
-        if not self.network_relaxed:
-            return float(self.max_bound)
-        return float(self.refine_max_bound)
+        max_bound with the adaptive lasso (n_iter: iteration of the loop, unused by this rule."""
+        if n_iter >= self.min_n_loops:
+            return self.refine_max_bound
+        else:
+            q = n_iter / self.min_n_loops
+            return float(self.max_bound * (1 - q) + self.refine_max_bound * q)
 
-    def _bic_settings(self, sels, y_real, times=None, traj=None, **mode):
+    def _debias_settings(self):
+        """Settings of the refinement of the network fits without EBIC path (inference_network_multi debias): bounds
+        max_bound x c_e (network_bic_debias_bound), None when off."""
+        if not self.network_bic_debias_bound:
+            return None
+        return dict(steps=int(self.network_bic_debias_steps), joint=bool(self.network_bic_debias_joint))
+
+    def _bic_settings(self, sels, y_real, **mode):
         """Settings of bic_prune_gene for each sub-sample sels (index arrays of the states): ratio = real cells behind
         its states (n of its EBIC), mode: fit / core (main_loop_inference); bound of the path from a first fit:
-        refine_max_bound (its point with every candidate being the relaxed refinement); times (time of every state):
-        order of the path given the changes of each target in time with network_bic_time (network_bic_change_rate),
-        along the trajectories traj (trajectory of every state; None: states drawn apart per time)."""
+        refine_max_bound (its point with every candidate being the relaxed refinement)."""
         y_real = np.asarray(y_real)
 
         def ratio(sel):
@@ -1562,8 +1871,10 @@ class NetworkModel:
         bic = dict(gamma=self.network_bic_gamma, tie=self.network_bic_tie,
                    max_regulators=self.network_bic_max_regulators,
                    max_bound=float(self.refine_max_bound),
-                   time=None if times is None or not self.network_bic_time else np.asarray(times, dtype=float),
-                   traj=None if traj is None else np.asarray(traj), change=float(self.network_bic_change_rate), **mode)
+                   debias=bool(self.network_bic_debias_bound),
+                   debias_steps=int(self.network_bic_debias_steps),
+                   debias_joint=bool(self.network_bic_debias_joint),
+                   ordered=bool(self.network_bic_ordered), **mode)
         return [dict(bic, ratio=ratio(sel), n=ratio(sel) * len(sel)) for sel in sels]
 
     def _bic_collect(self, fits, bic, inits=None, tmps=None, verb=True):
@@ -1591,8 +1902,9 @@ class NetworkModel:
         return out
 
     def _bic_due(self, n_iter, min_n_loops, model_learning, ml_freeze, hard_forcing_ref, verb=True):
-        """True when the network fit of iteration n_iter is pruned (network_bic_in_loop): after min_n_loops, once the
-        family selection of model_learning_grn is over; never with hard_forcing_ref or the mixed model."""
+        """True when the GRN fit of iteration n_iter is pruned (network_bic_in_loop): after min_n_loops (ramp of the
+        targets over) and the family selection of model_learning_grn (whatever the chromatin
+        network, pruned after its own selection); never with hard_forcing_ref or the mixed model."""
         due = self.network_bic_in_loop and n_iter > min_n_loops and (not model_learning or n_iter >= ml_freeze)
         if due and (hard_forcing_ref or self._mixed_prior() is not None):
             if verb:
@@ -1610,15 +1922,15 @@ class NetworkModel:
         return not pruned_in_loop
 
     def _bic_prune_network(self, rows, y_samples, targets, y_prot, ks, basal, inter, inter_tmp, samples_id, y_real,
-                           basal_ref, inter_ref, hard_forcing_ref, ref_constraint_pct, y_prot_mem=None, y_prot_mod=None,
-                           weight_fm=0.0, dist_targets=None, times=None, traj=None, verb=True):
+                           basal_ref, inter_ref, hard_forcing_ref, ref_constraint_pct, y_prot_mod=None,
+                           weight_fm=0.0, dist_targets=None, verb=True):
         """EBIC pruning at the end of fit_network: regulators of each target selected by an extended BIC
-        (bic_prune_gene) with the data terms of the network fits (row weights of fit_network_balance, flow matching
-        y_prot_mod at weight_fm, distribution term dist_targets), n = the real cells behind the states. Always per
-        sub-sample (n of the same order everywhere): each sub-sample fit of the last update (_last_fits) pruned on its
+        (bic_prune_gene) with the data terms of the network fits (flow matching y_prot_mod at weight_fm, distribution
+        term dist_targets), n = the real cells behind the states. Always per sub-sample (n of the same order
+        everywhere): each sub-sample fit of the last update (_last_fits) pruned on its
         own states from its first fit (core_inference, the path in place of its refinement: corrections up to
-        refine_max_bound S / S_A), then averaged (_mean_fit); when the network changed since these fits (model
-        learning, refine_in_loop), the current network pruned on each of these sub-samples (corrections up to S / S_A);
+        refine_max_bound), then averaged (_mean_fit); when the network changed since these fits (model
+        learning, refine_in_loop), the current network pruned on each of these sub-samples (corrections up to 1);
         without sub-sample fits of these states, the network pruned on the states rows.
         Selections in self.network_bic_table. Returns (basal, inter, inter_tmp), the pruned edges also removed from
         inter_tmp."""
@@ -1635,7 +1947,7 @@ class NetworkModel:
         nets = last[2] if core else [(basal, inter, basal, inter_tmp)] * len(sels)
         b_init = [f[2] if core else f[0] for f in nets]
         i_init = [f[3] if core else f[1] for f in nets]
-        bic = self._bic_settings(sels, y_real, times=times, traj=traj, core=core)
+        bic = self._bic_settings(sels, y_real, core=core)
         fits = inference_network_multi(
             list(sels), y_samples, targets, y_prot, y_prot_mod if weight_fm > 0 else None, ks,
             n_stimuli=self.n_stimuli, samples_id=samples_id,
@@ -1645,7 +1957,7 @@ class NetworkModel:
             hard_forcing_ref=hard_forcing_ref, ref_constraint_pct=ref_constraint_pct,
             seuil_min_network_intensity=self.seuil_min_network_intensity,
             sample_conditions=self.sample_conditions, condition_pen=self.network_condition_pen,
-            gene_mask=self.gene_mask, sigma_spec_grn=self._spec_grn(), y_prot_mem=y_prot_mem,
+            gene_mask=self.gene_mask, sigma_spec_grn=self._spec_grn(),
             dist_targets=dist_targets, bic_prune=bic, **self._penalty_kw(ks, y_real, targets, y_samples))
         pruned = self._bic_collect(fits, bic, inits=i_init, tmps=[(f[2], f[3]) for f in nets], verb=verb)
         if separate:
@@ -1654,11 +1966,12 @@ class NetworkModel:
         return basal_new, inter_new, inter_tmp_new
 
     def _network_importance(self, rows, y_samples, targets, y_prot, ks, basal, inter, samples_id, y_real, basal_ref,
-                            inter_ref, y_prot_mem=None, verb=True, tag='fit_network'):
+                            inter_ref, verb=True, tag='fit_network', row_gates=None):
         """Signed importance of each regulation of the network (basal, inter) on the states rows (importance_gene: share
-        of the deviance left by the basals and self-regulation of its target that the regulators explain, split among
-        them in proportion to |theta|: comparable between targets and families of sigma), with the sign of the
-        regulation; laid out as inter. Every edge of the network is scored, in ref_network or not (hard_forcing_ref)."""
+        of the deviance left by the basals and self-regulation of its target
+        that the regulators explain, split among them in proportion to |theta|: comparable between targets and families
+        of sigma), with the sign of the regulation; laid out as inter. Every edge of the network is scored, in ref_network or not (hard_forcing_ref).
+        row_gates (multiome, states without real cell): gates of the rows, in place of those of their real cells."""
         present = np.asarray(inter, dtype=float) != 0
         present = present.any(axis=0) if present.ndim == 3 else present
         ref = np.where(present & (self.ref_network == 0), 1.0, self.ref_network)
@@ -1668,8 +1981,9 @@ class NetworkModel:
             weight_flow_matching=0.0, final=0, constrain_basal_uniform=self.constrain_basal_uniform,
             seuil_min_network_intensity=self.seuil_min_network_intensity,
             sample_conditions=self.sample_conditions, condition_pen=self.network_condition_pen,
-            gene_mask=self.gene_mask, sigma_spec_grn=self._spec_grn(), y_prot_mem=y_prot_mem,
-            importance=True, **self._penalty_kw(ks, y_real, targets, y_samples))[0][5]
+            gene_mask=self.gene_mask, sigma_spec_grn=self._spec_grn(),
+            importance=True, **dict(self._penalty_kw(ks, y_real, targets, y_samples),
+                                    **({} if row_gates is None else dict(row_gates=row_gates))))[0][5]
         imp = np.sign(np.asarray(inter, dtype=float)) * np.nan_to_num(np.broadcast_to(imp, np.shape(inter)))
         if verb:
             a = np.abs(imp).copy()
@@ -1690,41 +2004,33 @@ class NetworkModel:
         if not states or self.inter_t is None:
             return None
         rng = np.random.default_rng(task_seed(self.seed, 11))
-        Y, K, S = [], [], []
+        Y, K, S, Gt = [], [], [], []
         for e in states:
             n = len(e['P'])
             w = np.asarray(e['w'], dtype=float)
             idx = rng.choice(n, n, p=w / w.sum()) if w.sum() > 0 else np.arange(n)
             Y.append(e['P'][idx]), K.append(e['kon'][idx]), S.append(np.full(n, int(e['sample'])))
-        Y, K, S = np.concatenate(Y), np.concatenate(K), np.concatenate(S)
+            Gt.append(np.asarray(e['gate'])[idx] if e.get('gate') is not None else np.ones_like(e['kon'][idx]))
+        Y, K, S, Gt = np.concatenate(Y), np.concatenate(K), np.concatenate(S), np.concatenate(Gt)
         basal_eff, inter_eff = np.mean(self.basal_t, axis=0), np.mean(self.inter_t, axis=0)
         return self._network_importance(np.arange(len(Y)), S, K, Y, ks, basal_eff, inter_eff, samples_id,
-                                        np.full(len(Y), -1), None, None, verb=verb, tag='refine_network_degradations')
+                                        np.full(len(Y), -1), None, None, verb=verb, tag='refine_network_degradations',
+                                        row_gates=Gt if self.cell_gates is not None else None)
 
     def _penalty_kw(self, ks, y_real=None, y_kon=None, y_samples=None):
         """Penalties and data term of the network fits (inference_network_multi; ks: mixtures of the fit, for the
         central modes of the ordinal cost; y_real, y_kon, y_samples: real cell, target kon and sample index of each
-        state): fit_network_cost (ordinal cost with soft targets: the expected warped targets, _warped_targets) and,
-        with fit_likelihood after the ramp (_lik_on), the likelihoods of the levels of the real cells and the levels and
-        kappa of the samples (level_data)."""
+        state): fit_network_cost (ordinal cost with soft targets: the expected warped targets, _warped_targets)."""
         cost = self.fit_network_cost
-        lev = getattr(self, '_lev_cells', None)
-        ok = lev is not None and y_real is not None and len(np.asarray(y_real)) and \
-            np.max(np.asarray(y_real)) < len(lev[0])
-        level_data, lik = None, False
-        if self._fit_likelihood() and ok and getattr(self, '_lik_on', False):
-            level_data = (lev[0], lev[1], self._net_kappa, y_real) + self._sample_levels(ks) + \
-                (self._kappa_samples(self._n_central(ks)),)
-            lik = True
         ordinal_u = None
         if cost == 'ordinal' and y_kon is not None and y_samples is not None:
             ordinal_u = self._warped_targets(y_kon, y_real, y_samples, ks)
         mb = getattr(self, '_max_bound_now', None)  # schedule of the loops (_refine_max_bound), else the floor
-        return dict(max_bound=float(self.refine_max_bound if mb is None else mb),
+        return dict(max_bound=float(self.refine_max_bound if mb is None else mb), regulator_cap=self._regulator_cap(),
                     qut_level=self.qut_level, qut_n_perm=self.qut_n_perm, network_ridge=self.network_ridge,
                     network_relaxed=self.network_relaxed, herbach_threshold_sd=self.herbach_threshold_sd,
-                    network_cost=cost, network_balance=self.fit_network_balance, level_data=level_data,
-                    network_likelihood=lik, ordinal_u=ordinal_u,
+                    network_cost=cost, ordinal_u=ordinal_u,
+                    row_gates=self._gates_of(y_real),
                     ordinal_mid=self._central_modes(ks, self._n_central(ks)) if cost == 'ordinal' else None)
 
     def _warped_targets(self, y_kon, y_real, rows_samples, ks, lam=None):
@@ -1733,7 +2039,9 @@ class NetworkModel:
         mixed with the warps of its EMD basin as the network targets (lam, default _target_mix; the ordinal cost is
         linear in its warped targets: the M-step of the EM, where T_k(E_q[tau]) would take a cell split between the
         extreme modes for the central one); states without real cell at the warps of their y_kon. rows_samples: sample
-        index of each state. None without posteriors (hard targets: the warps of the targets)."""
+        index of each state. None without posteriors (hard targets: the warps of the targets). Genes with regions
+        (multiome): targets of sigma, E_q[g T_k(u)] / E_q[g] (u = tau / g, g the gate of each level, _level_gates; the
+        basin at its gate), the expectation of the gate-weighted cost per unit of the gate of the row."""
         out = self._posterior_levels(y_kon, y_real, rows_samples, ks)
         if out is None:
             return None
@@ -1743,133 +2051,96 @@ class NetworkModel:
         kb = sigmoid_amplitudes(ks)
         kb = kb[rs] if ks.ndim == 3 else kb[None]
         tau_l = sigmoid_target(lev, kb[..., :1], kb[..., 1:])  # (N, G, L)
+        N, G, L = tau_l.shape
+        gl = self._level_gates_rows(y_real, L)  # multiome: gates of the levels, targets of sigma
+        if gl is not None:
+            tau_l, P = gated_targets(tau_l, gl), P * gl
         mid = self._central_modes(ks, self._n_central(ks))
         mid = mid[np.minimum(rs, len(mid) - 1)]  # (N, G)
-        N, G, L = tau_l.shape
         w1, w2 = ordinal_targets(np.ascontiguousarray(tau_l, dtype=float).ravel(),
                                  np.ascontiguousarray(np.repeat(mid, L, axis=1), dtype=float).ravel())
-        u1, u2 = (P * w1.reshape(N, G, L)).sum(axis=2), (P * w2.reshape(N, G, L)).sum(axis=2)
+        u1, u2, den = (P * w1.reshape(N, G, L)).sum(axis=2), (P * w2.reshape(N, G, L)).sum(axis=2), P.sum(axis=2)
         lam = self._target_mix if lam is None else lam
         if lam > 0:  # EMD basins of the real cells, as _soft_target_modes
             r = np.flatnonzero(np.asarray(y_real) >= 0)
-            tb = sigmoid_target(self.modes[np.asarray(y_real)[r]], kb[r if len(kb) > 1 else [0], :, 0],
+            tb = sigmoid_target(self._hard_targets()[np.asarray(y_real)[r]],
+                                kb[r if len(kb) > 1 else [0], :, 0],
                                 kb[r if len(kb) > 1 else [0], :, 1])
-            b1, b2 = ordinal_targets(np.ascontiguousarray(tb, dtype=float).ravel(),
+            gb = np.ones_like(tb) if gl is None else self.cell_gates[np.asarray(y_real)[r]]
+            b1, b2 = ordinal_targets(np.ascontiguousarray(gated_targets(tb, gb) if gl is not None else tb,
+                                                          dtype=float).ravel(),
                                      np.ascontiguousarray(mid[r], dtype=float).ravel())
-            u1[r] = lam * b1.reshape(len(r), G) + (1 - lam) * u1[r]
-            u2[r] = lam * b2.reshape(len(r), G) + (1 - lam) * u2[r]
+            u1[r] = lam * gb * b1.reshape(len(r), G) + (1 - lam) * u1[r]
+            u2[r] = lam * gb * b2.reshape(len(r), G) + (1 - lam) * u2[r]
+            den[r] = lam * gb + (1 - lam) * den[r]
+        if gl is not None:  # per unit of gate (the gate of the row weighs the cost)
+            u1, u2 = (np.where(den > GATE_MIN, a / np.maximum(den, GATE_MIN), 0.0) for a in (u1, u2))
         return u1, u2
 
     def _ot_net_targets(self, cell_idx, s_idx, ks, kb_s):
         """Targets (tau_end, tau_end2) of the network term of the OT (my_otdistance) for the real cells cell_idx of
         sample s_idx (bounds kb_s): the sigmoid targets of the network targets (soft with one_hot_probas = False) and no
-        second array, or with the ordinal cost on soft targets (_ordinal_soft) the expected warped targets (u1, u2)."""
+        second array, or with the ordinal cost on soft targets (_ordinal_soft) the expected warped targets (u1, u2);
+        multiome: targets of sigma (gated_targets at the gates of the cells, gate_end of the OT)."""
         ns = self.n_stimuli
         if self._ordinal_soft():
             u1, u2 = self._warped_targets(self.modes[cell_idx], cell_idx, np.full(len(cell_idx), s_idx), ks)
             return np.ascontiguousarray(u1[:, ns:]), np.ascontiguousarray(u2[:, ns:])
-        kon = self.modes[cell_idx] if self.modes_soft is None else self._soft_target_modes(cell_idx)
-        return np.ascontiguousarray(sigmoid_target(kon[:, ns:], kb_s[ns:, 0], kb_s[ns:, 1])), np.zeros((0, 0))
+        kon = self._hard_targets()[cell_idx] if self.modes_soft is None else self._soft_target_modes(cell_idx)
+        tau = sigmoid_target(kon[:, ns:], kb_s[ns:, 0], kb_s[ns:, 1])
+        if self.cell_gates is not None:
+            tau = gated_targets(tau, self._gates_of(cell_idx)[:, ns:])
+        return np.ascontiguousarray(tau), np.zeros((0, 0))
+
+    def _fm_ot_kwargs(self, n_iter, context, kon_src, kb_s, src_real):
+        """Flow-matching arguments of my_otdistance (flow_matching_in_ot): weight of the network fits (ramped to
+        weight_flow_matching at min_n_loops; full outside the training loop), nodes and their position, sigmoid targets
+        of the sources (their kon) and, multiome, their gates; {} without it."""
+        if not self.flow_matching_in_ot or self.weight_flow_matching <= 0:
+            return {}
+        w = self.weight_flow_matching * (1.0 if context is not None
+                                         else min(1.0, (n_iter - 1) / max(self.min_n_loops, 1)))
+        if w <= 0:
+            return {}
+        ns = self.n_stimuli
+        tau = sigmoid_target(np.asarray(kon_src, dtype=float), kb_s[ns:, 0], kb_s[ns:, 1])
+        out = dict(fm_weight=float(w), fm_nodes=int(self.flow_matching_nodes), fm_centred=self._fm_centred())
+        if self.cell_gates is not None:  # multiome: targets of sigma of the sources, their gates as weights
+            gate = self._gates_of(src_real)[:, ns:]
+            out['gate_fm_init'] = np.ascontiguousarray(gate, dtype=np.float64)
+            tau = gated_targets(tau, gate)
+        out['tau_init'] = np.ascontiguousarray(tau, dtype=np.float64)
+        return out
 
     def _ordinal_soft(self):
         """True when the network cost of the OT and of the stopping errors is the ordinal cost on soft targets (expected
-        warped targets, _warped_targets; not with the likelihood)."""
-        return self._ot_metric() == 'ordinal' and not self._ot_lik() and not self.one_hot_probas and \
+        warped targets, _warped_targets)."""
+        return self._ot_metric() == 'ordinal' and not self.one_hot_probas and \
             self.posteriors_soft is not None
 
-    def _sample_levels(self, ks):
-        """Positions tau (S, G_tot, M) of the levels of each gene in the samples 0..S-1 of ks (S = _n_central(ks)) and
-        log-likelihoods 0 on them / -inf beyond (S, G_tot, M), M that of the levels of the real cells (_lev_cells):
-        the levels of the states without real cell and of the nodes, whose level is that of their target."""
-        ks = np.asarray(ks, dtype=float)
-        n = self._n_central(ks)
-        M = self._lev_cells[0].shape[2] if getattr(self, '_lev_cells', None) is not None else ks.shape[-1]
-        k = np.stack([ks_of(ks, s) for s in range(n)])[..., :M]  # (S, G, M)
-        kb = sigmoid_amplitudes(k)
-        tl = sigmoid_target(k, kb[..., :1], kb[..., 1:])
-        n_lev = np.stack([self._n_levels(ks_of(ks, s)) for s in range(n)])
-        return tl, np.where(np.arange(M)[None, None, :] < n_lev[..., None], 0.0, -np.inf)
-
-    def _kappa_samples(self, n=1):
-        """Precision kappa (max(n, S), G_tot) of the network prior on the levels in each sample (constant over its
-        cells: _net_kappa of its first cell; 1 where it has no cell)."""
-        kap, cs = self._net_kappa, self._cell_s
-        out = np.ones((max(int(n), int(cs.max()) + 1 if len(cs) else 1), kap.shape[1]))
-        for s in np.unique(cs):
-            out[s] = kap[np.flatnonzero(cs == s)[0]]
-        return out
-
-    def _fit_likelihood(self):
-        """fit_likelihood: None (False), 'network' or 'network+ot'."""
-        v = self.fit_likelihood
-        if v in (False, None, 0, 'False', 'false', ''):
-            return None
-        if v not in ('network', 'network+ot'):
-            raise ValueError(f"fit_likelihood must be False, 'network' or 'network+ot', got {v!r}")
-        return v
-
-    def _ot_lik(self):
-        """True when the network term of the OT (and the stopping errors) is the likelihood of the counts."""
-        return self._fit_likelihood() == 'network+ot' and getattr(self, '_lik_on', False) and \
-            getattr(self, '_lev_cells', None) is not None
-
-    def _lik_ot_kw(self, cell_idx):
-        """Likelihood arrays of the real cells cell_idx for the network term of the OT (my_otdistance), {} unless
-        _ot_lik."""
-        if not self._ot_lik():
-            return {}
-        ns = self.n_stimuli
-        ll, tl = self._lev_cells
-        ll = ll[cell_idx, ns:]
-        ok = np.isfinite(ll)  # levels of each gene: the kernels use no infinity (fastmath)
-        return dict(lik_ll=np.ascontiguousarray(np.where(ok, ll, 0.0)), lik_ok=ok.astype(float),
-                    lik_tl=np.ascontiguousarray(tl[cell_idx, ns:]),
-                    lik_kap=np.ascontiguousarray(self._net_kappa[cell_idx, ns:], dtype=float))
-
-    def _lik_rows(self, tau, real, pos, ks):
-        """Likelihood arrays (ll, tl, kappa) (n, G_tot - ns, ...) of rows of targets tau (n, G_tot - ns): the counts of
-        the real cell real >= 0, else the level of the target (onehot_levels) among those of the sample pos."""
-        ns = self.n_stimuli
-        real = np.asarray(real, dtype=int)
-        tl_s, ll0_s = self._sample_levels(ks)
-        ps = np.minimum(pos, len(tl_s) - 1)
-        kap_s = self._kappa_samples(len(tl_s))
-        ll, tl, kap = ll0_s[ps][:, ns:].copy(), tl_s[ps][:, ns:].copy(), kap_s[ps][:, ns:].copy()
-        r = real >= 0
-        ll[~r] = onehot_levels(tau[~r], tl[~r], ll[~r])
-        ll[r], tl[r], kap[r] = (self._lev_cells[0][real[r], ns:], self._lev_cells[1][real[r], ns:],
-                                self._net_kappa[real[r], ns:])
-        return ll, tl, kap
-
-    def _state_error(self, y_prot, kon_beta, ks, inter, basal, samples_id, samples_data, mem, real):
-        """Stopping error of the states with the network term of the OT (gene weights _error_gene_weights): with the
-        likelihood of the counts (_ot_lik), lik_cost_any of the real cell of each state (real >= 0), of the level of its
-        target otherwise (onehot_levels, same units); ordinal cost on soft targets (_ordinal_soft), against the expected
-        warped targets (_warped_targets). Weighted mean over the genes, mean over the states."""
+    def _state_error(self, y_prot, kon_beta, ks, inter, basal, samples_id, samples_data, real):
+        """Stopping error of the states with the network term of the OT (gene weights _error_gene_weights): ordinal cost
+        on soft targets (_ordinal_soft), against the expected warped targets (_warped_targets; multiome: of sigma,
+        times the gates). Weighted mean over the genes, mean over the states."""
         ns = self.n_stimuli
         sd = self.samples_data if samples_data is None else samples_data
         sid = np.sort(np.unique(sd)) if samples_id is None else np.asarray(samples_id)
-        sig = self._sigma_bar(y_prot, mem, ks, inter, basal, sid, sd)[:, ns:]
+        sig = self._sigma_bar(y_prot, ks, inter, basal, sid, sd)[:, ns:]
         pos = np.searchsorted(sid, sd)
         gw = self._error_gene_weights(ks, sid)[pos][:, ns:]
         mids = self._central_modes(ks, len(sid))[pos][:, ns:]
-        code = cost_code(self._ot_metric())
-        if self._ot_lik():
-            kb = sigmoid_amplitudes(ks)
-            kb = kb[pos] if np.ndim(ks) == 3 else kb[None]
-            tau = sigmoid_target(np.asarray(kon_beta, dtype=float), kb[..., 0], kb[..., 1])[:, ns:]
-            err = lik_cost_any(sig, *self._lik_rows(tau, real, pos, ks), code, mids)
-        else:
-            u1, u2 = self._warped_targets(kon_beta, real, pos, ks)
-            err = ordinal_cost_w(np.ascontiguousarray(sig).ravel(), np.ascontiguousarray(u1[:, ns:]).ravel(),
-                                 np.ascontiguousarray(u2[:, ns:]).ravel(),
-                                 np.ascontiguousarray(mids).ravel()).reshape(sig.shape)
+        u1, u2 = self._warped_targets(kon_beta, real, pos, ks)
+        err = ordinal_cost_w(np.ascontiguousarray(sig).ravel(), np.ascontiguousarray(u1[:, ns:]).ravel(),
+                             np.ascontiguousarray(u2[:, ns:]).ravel(),
+                             np.ascontiguousarray(mids).ravel()).reshape(sig.shape)
+        gates = self._gates_of(real)
+        if gates is not None:  # multiome: targets of sigma, the gate weighs the cost
+            err = err * gates[:, ns:]
         return float(np.mean(np.sum(gw * err, axis=1) / np.maximum(gw.sum(axis=1), EPS)))
 
     def _ot_metric(self):
-        """Network cost of the OT, its gene weights and the stopping errors: that of the prior (fit_network_cost) when
-        they are the likelihood of the counts, else fit_ot_cost."""
-        return self.fit_network_cost if self._ot_lik() else self.fit_ot_cost
+        """Network cost of the OT, its gene weights and the stopping errors (fit_ot_cost)."""
+        return self.fit_ot_cost
 
     def _kappa_ml(self, ll, C, n_grid=60):
         """Precision kappa of the prior exp(-kappa C) on the levels maximising the mean log-likelihood of the counts of
@@ -1900,7 +2171,8 @@ class NetworkModel:
     def _central_modes(self, ks, n):
         """Position tau (n, G_tot) of the central main mode of each gene in the samples 0..n-1 (mixtures ks, levels the
         modes and the transit_nodes transitions between them; with several central modes, the one nearest to 1/2), -1
-        without central mode: the cut of the ordinal cost."""
+        without central mode: the cut of the ordinal cost. Genes with regions (multiome): the central mode mu of sigma
+        of their joint states (the costs compare sigma with its targets), -1 without; the gates are not modes."""
         return np.stack([self._central_modes_of(ks_of(ks, k), k) for k in range(n)]) if n else \
             np.zeros((0, np.shape(ks)[-2]))
 
@@ -1917,6 +2189,8 @@ class NetworkModel:
             if (L[g] + step - 1) % step == 0 and n_main >= 3:  # central main modes: every step-th level inside
                 tau = sigmoid_target(ks_s[g, step:(n_main - 1) * step:step], ks_s[g, 0], ks_s[g].max())
                 out[g] = float(tau[np.argmin(np.abs(tau - 0.5))])
+        for g, J in (self.joint_states or {}).items():  # multiome: central mode of sigma, not of the gated levels
+            out[g] = -1.0 if J.get('mid') is None else float(J['mid'])
         return out
 
     def _n_central(self, ks):
@@ -1924,67 +2198,53 @@ class NetworkModel:
         tr = None if self.transit_nodes is None else np.asarray(self.transit_nodes)
         return max(ks.shape[0] if np.ndim(ks) == 3 else 1, len(tr) if tr is not None and tr.ndim == 2 else 1)
 
-    def _schedule_u(self, n_iter, context=None):
-        """Position u = (n_iter - 1) / min_n_loops of the gene weights of the network terms (2 for the test set,
-        context)."""
-        return 2.0 if context is not None else max(n_iter - 1, 0) / max(self.min_n_loops, 1)
+    def _schedule_u(self, n_iter, context=None, start=None):
+        """Position u in [0, 1] of the gene weights of the network terms (ot_gene_weight_schedule): (n_iter - start) /
+        min_n_loops clipped to [0, 1], start = _gw_start (set by the loop) by default; 1 for the test set (context)."""
+        if context is not None:
+            return 1.0
+        start = self._gw_start if start is None else start
+        return min(max(n_iter - start, 0) / max(self.min_n_loops, 1), 1.0)
 
     def _ot_gene_weights(self, ks_s, s_idx, n_iter, vect_samples_id, samples_id, context):
         """Gene weights (G - ns,) of the network term of the OT of sample s_idx, at u (_schedule_u), on the genes of two
         distinct modes, with the sum of w_c = cost_gene_weights of fit_ot_cost (1 - k_low / k_high, squared for the
-        euclidean cost): geometric interpolation from w_c (u = 0) to equal weights (u = 1), then equal weights, or with
-        ot_gene_weight_schedule, to 1 / null deviance in fit_ot_cost (u = 2; _null_deviance of the positions of the
+        euclidean cost): a single geometric ramp from w_c (u = 0) to equal weights (u = 1), or with
+        ot_gene_weight_schedule to 1 / null deviance in fit_ot_cost (u = 1; _null_deviance of the positions of the
         basins of the real cells of the sample: each gene weighs as the fraction of its deviance explained, a
-        population missed costing the same whatever its share; 1 / (2 Var(tau)) for the euclidean cost; with the
-        likelihood in the OT, _lik_null_deviance of the counts of these cells)."""
+        population missed costing the same whatever its share; 1 / (2 Var(tau)) for the euclidean cost)."""
         self._weights_cells = (np.asarray(vect_samples_id), np.asarray(samples_id))  # for the stopping errors
         return self._gene_weights_at(ks_s, s_idx, self._schedule_u(n_iter, context), vect_samples_id, samples_id)
 
     def _gene_weights_at(self, ks_s, s_idx, u, vect_samples_id, samples_id):
         """Gene weights (G - ns,) of the OT of sample s_idx at u (_ot_gene_weights); vect_samples_id: sample of each
-        row of self.modes (real cells), None: no null-deviance stage (u capped at 1)."""
+        row of self.modes (real cells), None: towards equal weights (no null deviance)."""
         ns = self.n_stimuli
         w_k = cost_gene_weights(ks_s, cost_code(self._ot_metric()))[ns:]
-        if not self.ot_gene_weight_schedule or vect_samples_id is None:
-            u = min(u, 1.0)
+        u = min(max(float(u), 0.0), 1.0)
         on = w_k > 0
-        if u <= 1.0:
-            w = np.where(on, np.power(np.maximum(w_k, EPS), 1.0 - u), 0.0)
-        else:
+        w_end = np.ones_like(w_k)  # end of the ramp: equal weights, or 1 / null deviance
+        if self.ot_gene_weight_schedule and vect_samples_id is not None and u > 0:
             kb = sigmoid_amplitudes(ks_s)
             cells = np.asarray(vect_samples_id) == samples_id[s_idx]
-            tau = sigmoid_target(np.asarray(self.modes, dtype=float)[cells][:, ns:], kb[ns:, 0], kb[ns:, 1])
+            tau = sigmoid_target(np.asarray(self._hard_targets(), dtype=float)[cells][:, ns:], kb[ns:, 0],
+                                 kb[ns:, 1])
             mid = self._central_modes_of(ks_s, s_idx)[ns:]
-            if self._ot_lik():  # null deviance of the likelihood of the counts, the network term of the OT
-                w_dev = 1.0 / self._lik_null_deviance(np.flatnonzero(cells), cost_code(self._ot_metric()), mid)
-            else:
-                w_dev = 1.0 / self._null_deviance(tau, cost_code(self._ot_metric()), mid)
-            w = np.where(on, np.power(w_dev, min(u - 1.0, 1.0)), 0.0)
+            gw = None if self.cell_gates is None else self.cell_gates[cells][:, ns:]  # multiome: targets of sigma
+            w_end = 1.0 / self._null_deviance(tau if gw is None else gated_targets(tau, gw),
+                                              cost_code(self._ot_metric()), mid, gw)
+        w = np.where(on, np.power(np.maximum(w_k, EPS), 1.0 - u) * np.power(w_end, u), 0.0)
         return w * w_k.sum() / max(w.sum(), EPS)
 
-    def _lik_null_deviance(self, cells, mode, mid):
-        """lik_null_deviance (G',) of the real cells cells (one sample) under the prior of code mode (central modes mid
-        (G',)), at the current kappa, cached per (cells, kappa)."""
-        ns = self.n_stimuli
-        kap = np.ascontiguousarray(self._net_kappa[cells, ns:], dtype=float)
-        key = ('lik', hash(np.ascontiguousarray(cells).tobytes()), hash(kap.tobytes()), int(mode),
-               hash(np.ascontiguousarray(mid).tobytes()))
-        cache = self.__dict__.setdefault('_null_dev_cache', {})
-        if key not in cache:
-            if len(cache) > 64:
-                cache.clear()
-            cache[key] = lik_null_deviance(self._lev_cells[0][cells, ns:], self._lev_cells[1][cells, ns:], kap, mode,
-                                           mid)
-        return cache[key]
-
-    def _null_deviance(self, tau, mode, mid):
+    def _null_deviance(self, tau, mode, mid, w=None):
         """null_deviance (G',) of the positions tau (n, G') of the basins in the network cost of code mode (central
-        modes mid (G',)), cached per (positions, cost)."""
-        key = (hash(np.ascontiguousarray(tau).tobytes()), int(mode), hash(np.ascontiguousarray(mid).tobytes()))
+        modes mid (G',); w (n, G'), multiome: the gates, tau the targets of sigma), cached per (positions, cost)."""
+        key = (hash(np.ascontiguousarray(tau).tobytes()), int(mode), hash(np.ascontiguousarray(mid).tobytes()),
+               None if w is None else hash(np.ascontiguousarray(w).tobytes()))
         cache = self.__dict__.setdefault('_null_dev_cache', {})
         if key in cache:
             return cache[key]
-        out = null_deviance(tau, mode, mid)
+        out = null_deviance(tau, mode, mid, w)
         if len(cache) > 64:
             cache.clear()
         cache[key] = out
@@ -1994,7 +2254,7 @@ class NetworkModel:
         """Gene weights (len(sid), G_tot) of the stopping errors, row k for the sample of index k: those of the OT
         (_gene_weights_at) at the position _err_u of the loop (the end of the schedule by default), on the real cells
         of the last OT (_weights_cells); 0 on the stimuli."""
-        ns, u = self.n_stimuli, getattr(self, '_err_u', 2.0)
+        ns, u = self.n_stimuli, getattr(self, '_err_u', 1.0)
         cells, ids = getattr(self, '_weights_cells', (None, None))
         out = np.zeros((len(sid), np.shape(ks)[-2]))
         for k in range(len(sid)):
@@ -2003,22 +2263,297 @@ class NetworkModel:
         return out
 
     @staticmethod
-    def _mode_network_cost(kon_pred, obj, code=0, mid=-1.0, u=None):
+    def _mode_network_cost(kon_pred, obj, code=0, mid=-1.0, u=None, gate=None):
         """Network term of the basin costs, -log p(mode | network) up to kappa (cells x modes): the network cost of
         code (_prior_code: KL(tau_m || sigma), 2 (tau_m - sigma)^2 or the ordinal cost with the central mode mid)
         between sigma and tau_m, the sigmoid targets of the predicted kon and of the modes obj; and the gene weight of the EMD basins (cells x 1), w = 1 - k_low / k_high for both costs (a
         stability weight, not a unit: the scale is kappa), so that weakly separated genes keep a weak network term in
         the forcing; at u (_schedule_u), w^(1 - u) up to equal weights from u = 1 on (no null-deviance stage: the
-        basins are one EMD per gene, whose network term is scaled by the precision kappa). Returns (cost, w)."""
+        basins are one EMD per gene, whose network term is scaled by the precision kappa). Multiome, gate (n,) or
+        (n, L): gate x the cost against the targets of sigma tau_m / gate (cost_any). Returns (cost, w)."""
         k_lo, k_hi = obj[:, :1], obj.max(axis=1, keepdims=True)
         sig = sigmoid_target(np.asarray(kon_pred, dtype=float)[:, None], k_lo, k_hi)
         tau = sigmoid_target(obj, k_lo, k_hi)
         sig_b = np.ascontiguousarray(np.broadcast_to(sig, tau.shape), dtype=float).ravel()
-        kl = cost_any(sig_b, np.ascontiguousarray(tau, dtype=float).ravel(), code, mid).reshape(tau.shape)
+        if gate is not None:  # multiome: gate (n,) of the cells or (n, L) of the levels, gate x C(sigma, tau / gate)
+            gate = np.asarray(gate, dtype=float)
+            gate = np.ascontiguousarray(np.broadcast_to(gate[:, None] if gate.ndim == 1 else gate, tau.shape)).ravel()
+        kl = cost_any(sig_b, np.ascontiguousarray(tau, dtype=float).ravel(), code, mid, gate=gate).reshape(tau.shape)
         w = np.clip(1.0 - k_lo / np.maximum(k_hi, EPS), 0.0, 1.0)
         if u is not None:
             w = np.where(w > 0, np.power(np.maximum(w, EPS), max(1.0 - u, 0.0)), 0.0)
         return kl, w
+
+    @staticmethod
+    def _transit_ends(grp):
+        """Lower and upper main levels (L,) of each level of the groups grp (transit_groups: a main level is its own)
+        and the transition levels (L,) bool."""
+        grp = np.asarray(grp)
+        first = {int(k): int(np.flatnonzero(grp == k)[0]) for k in np.unique(grp)}
+        tr = grp % 2 == 1
+        lo = np.array([first[int(k) - 1] if t else i for i, (k, t) in enumerate(zip(grp, tr))], dtype=int)
+        hi = np.array([first[int(k) + 1] if t else i for i, (k, t) in enumerate(zip(grp, tr))], dtype=int)
+        return lo, hi, tr
+
+    @staticmethod
+    def _two_target_terms(lam, C_a, C_b, pi, mix):
+        """Network term (..., L) of levels whose target is one of two (costs C_a, C_b (..., L) of the network sigma
+        against them, pi the prior weight of the second, mix (..., L) bool): -log((1 - pi) exp(-lam C_a) + pi
+        exp(-lam C_b)) on mix, lam C_a elsewhere; and the posterior weight of the second target (..., L), 0 off mix."""
+        lam = np.asarray(lam, dtype=float)
+        a = np.log(np.clip(1.0 - pi, EPS, 1.0)) - lam * C_a
+        b = np.log(np.clip(pi, EPS, 1.0)) - lam * C_b
+        m = np.logaddexp(a, b)
+        return np.where(mix, -m, lam * C_a), np.where(mix, np.exp(b - m), 0.0)
+
+    @staticmethod
+    def _target_cost(kon_pred, obj, tau, code=0, mid=-1.0, gate=None):
+        """Network cost (n, L) between the sigma of the predicted kon (n,) (its position between the extreme levels of
+        obj (n, L)) and the targets tau (n, L); multiome, gates (n,) of the cells or (n, L) of the levels: gate x the
+        cost against the targets of sigma tau / gate (cost_any)."""
+        k_lo, k_hi = obj[:, :1], obj.max(axis=1, keepdims=True)
+        sig = sigmoid_target(np.asarray(kon_pred, dtype=float)[:, None], k_lo, k_hi)
+        sig_b = np.ascontiguousarray(np.broadcast_to(sig, np.shape(tau)), dtype=float).ravel()
+        if gate is not None:
+            gate = np.asarray(gate, dtype=float)
+            gate = np.ascontiguousarray(np.broadcast_to(gate[:, None] if gate.ndim == 1 else gate,
+                                                        np.shape(tau))).ravel()
+        return cost_any(sig_b, np.ascontiguousarray(tau, dtype=float).ravel(), code, mid,
+                        gate=gate).reshape(np.shape(tau))
+
+    def _level_target_pairs(self, g, obj, grp, cells):
+        """
+        Targets of the transition levels of gene g with transit_destination_targets, for the real cells cells (n,),
+        its levels obj (n, L) (groups grp, _transit_level_groups): (tau_a, tau_b, pi, mix) (n, L), the target being the
+        position tau_a, or on the transition levels mix one of the positions of their two modes tau_a, tau_b with the
+        prior weight pi of the upper one (_rise_prior), updated by the network term (_two_target_terms). None when
+        every level keeps its position.
+        """
+        n, L = obj.shape
+        if L < 2 or grp is None or not self.transit_destination_targets:
+            return None
+        lo_g, hi_g, tr_g = self._transit_ends(grp)
+        if not tr_g.any():
+            return None
+        pos = sigmoid_target(obj, obj[:, :1], obj.max(axis=1, keepdims=True))
+        tau_a, tau_b, pi, mix = pos.copy(), pos.copy(), np.zeros((n, L)), np.zeros((n, L), bool)
+        tau_a[:, tr_g], tau_b[:, tr_g] = pos[:, lo_g[tr_g]], pos[:, hi_g[tr_g]]
+        o = obj[0]
+        share = ((o - o[lo_g]) / np.maximum(o[hi_g] - o[lo_g], EPS))[tr_g]  # position between the two modes
+        pi[:, tr_g] = self._rise_prior(np.broadcast_to(share, (n, int(tr_g.sum()))), cells, g)
+        mix[:, tr_g] = True
+        return tau_a, tau_b, pi, mix
+
+    def _target_pairs_rows(self, cells, row_samples, ks, tau):
+        """_level_target_pairs (n, G_tot, L) of the real cells cells (n,) of samples row_samples (n,), the positions tau
+        (n, G_tot, L) for the genes without; None when no gene has any."""
+        if not self.transit_destination_targets:
+            return None
+        ks = np.asarray(ks, dtype=float)
+        L = tau.shape[2]
+        out = [np.array(tau, dtype=float), np.array(tau, dtype=float), np.zeros(tau.shape), np.zeros(tau.shape, bool)]
+        for s_idx in np.unique(row_samples):
+            rows = np.flatnonzero(row_samples == s_idx)
+            k_s = ks_of(ks, int(s_idx))
+            n_lev = self._n_levels(k_s)
+            for g in range(self.n_stimuli, k_s.shape[0]):
+                l_s = min(int(n_lev[g]), L)
+                obj = np.broadcast_to(k_s[g, :l_s], (len(rows), l_s))
+                tp = self._level_target_pairs(g, obj, self._transit_level_groups(g, int(s_idx), l_s), cells[rows])
+                if tp is not None:
+                    for k in range(4):
+                        out[k][rows, g, :l_s] = tp[k]
+        return tuple(out)
+
+    @staticmethod
+    def _trajectory_moves(y_kon, y_real, pairs, N_tot, n_cells):
+        """Moves up and down (n_cells, G_tot) of the trajectories of each real cell: each interval (a, b) of a
+        trajectory, compared by the levels (forcing modes y_kon) of its states, counts for the real cell of its start
+        (towards the next state) and for that of its end (from the previous state)."""
+        up, down = np.zeros((n_cells, y_kon.shape[1])), np.zeros((n_cells, y_kon.shape[1]))
+        for a, b, slots in pairs:
+            i0, i1 = N_tot * a + slots, N_tot * b + slots
+            d = np.asarray(y_kon[i1], dtype=float) - np.asarray(y_kon[i0], dtype=float)
+            for idx in (i0, i1):
+                r = np.asarray(y_real)[idx]
+                ok = r >= 0
+                np.add.at(up, r[ok], (d[ok] > 1e-9).astype(float))
+                np.add.at(down, r[ok], (d[ok] < -1e-9).astype(float))
+        return up, down
+
+    def _rise_prior(self, pos, cells, g=None):
+        """Prior share of rises pi of the transition levels at positions pos ((n, L) for gene g, or (n, G_tot, L) for
+        all genes) for the real cells cells (n,): (r up + pos) / (r (up + down) + 1), the moves of their trajectories
+        (_traj_moves, weight r of the ramp) with one pseudo-move at the position; the position without moves."""
+        mv = getattr(self, '_traj_moves', None)
+        if mv is None or mv[2] <= 0:
+            return pos
+        up, down, r = mv
+        up, down = (np.asarray(a)[cells][:, None] if g is not None else np.asarray(a)[cells][..., None]
+                    for a in ((up[:, g], down[:, g]) if g is not None else (up, down)))
+        return (r * up + pos) / (r * (up + down) + 1.0)
+
+    def set_joint_states(self, joint, n_cells, G_tot):
+        """Joint states (u, c) of the genes with regions {g: joint_state} (None or {}: none) and the gates of the
+        cells: cell_gates that of the chromatin state of their joint basins, cell_gates_soft the expected one under the
+        joint posteriors of the mixture; gates of the levels of the RNA grid seen alone (_joint_level_gates) under the
+        joint posteriors of the mixture (_level_gates_mix, fixed) and under the posteriors of the network targets
+        (_level_gates, updated by the basin updates)."""
+        self.joint_states = joint or None
+        self.cell_gates = self.cell_gates_soft = None
+        self._level_gates, self._level_gates_mix = {}, {}
+        if not joint:
+            return
+        self.cell_gates, self.cell_gates_soft = np.ones((n_cells, G_tot)), np.ones((n_cells, G_tot))
+        for g, J in joint.items():
+            post = np.asarray(J['post'], dtype=float)
+            if len(post) != n_cells:
+                raise ValueError('chromatin_mixture.npz does not match the cells of the data: rerun infer_mixture')
+            self.cell_gates[:, g] = J['gate'][np.asarray(J['basin_c'], dtype=int)]
+            self.cell_gates_soft[:, g] = np.einsum('nlm,m->n', post, J['gate']) / \
+                np.maximum(post.sum(axis=(1, 2)), EPS)
+            self._level_gates_mix[g] = self._joint_level_gates(J, post.reshape(n_cells, -1))
+            self._level_gates[g] = self._level_gates_mix[g].copy()
+
+    @staticmethod
+    def _joint_level_gates(J, W):
+        """Gates (n, L_v) of the levels of the RNA grid seen alone of a gene with regions: mean gate of its joint
+        states (u, c) at each level under the weights W (n, L M) (state l M + m), 1 at a level without weight."""
+        view = np.asarray(J['view'], dtype=int).ravel()
+        to_view = np.eye(int(view.max()) + 1)[view]
+        W = np.asarray(W, dtype=float)
+        gflat = np.tile(np.asarray(J['gate'], dtype=float), W.shape[1] // len(J['gate']))
+        den = W @ to_view
+        return np.where(den > EPS, ((W * gflat) @ to_view) / np.maximum(den, EPS), 1.0)
+
+    def _level_gates_rows(self, y_real, L, mixture=False):
+        """Gates (n, G_tot, L) of the levels of the real cell of each row (-1: none, gate 1), 1 for the genes without
+        regions: under the posteriors of the network targets (_level_gates), or of the mixture alone (mixture); None
+        without joint states."""
+        lg = getattr(self, '_level_gates_mix' if mixture else '_level_gates', None)
+        if not self.joint_states or not lg:
+            return None
+        y_real = np.asarray(y_real, dtype=int)
+        out = np.ones((len(y_real), self.cell_gates.shape[1], L))
+        r = y_real >= 0
+        for g, A in lg.items():
+            k = min(L, A.shape[1])
+            out[r, g, :k] = A[y_real[r], :k]
+        return out
+
+    def _gates_now(self):
+        """Gates (N_cells, G_tot) of the network targets (None without regions): those of the joint basins, or
+        (one_hot_probas = False) _target_mix x them + (1 - _target_mix) x the expected ones, as _soft_target_modes."""
+        if self.cell_gates is None:
+            return None
+        if self.one_hot_probas or self.modes_soft is None or self.cell_gates_soft is None:
+            return self.cell_gates
+        lam = self._target_mix
+        return self.cell_gates_soft if lam <= 0 else lam * self.cell_gates + (1 - lam) * self.cell_gates_soft
+
+    def _gates_of(self, real):
+        """Gates (n, G_tot) of the rows whose real cells are real (n,) (-1: none, gate 1): multiome, None otherwise."""
+        gates = self._gates_now()
+        if gates is None or real is None:
+            return None
+        real = np.asarray(real, dtype=int)
+        if len(real) and real.max() >= len(gates):
+            raise ValueError('the gates of the cells do not match the data: rerun infer_mixture')
+        out = np.ones((len(real), gates.shape[1]))
+        r = real >= 0
+        out[r] = gates[real[r]]
+        return out
+
+    @staticmethod
+    def _joint_groups(J):
+        """Mass groups (L M,) of the joint states (u, c), state l M + m: (group of u, chromatin state); None without
+        transitions (every state its own group)."""
+        if not J['transit'].any():
+            return None
+        M = len(J['gate'])
+        return (J['groups_u'][:, None] * M + np.arange(M)[None, :]).ravel()
+
+    @staticmethod
+    def _joint_masses(J, t):
+        """Masses (L M,) of the joint states at time t: pi_t(u) pi_t(c)."""
+        return np.outer(np.asarray(J['wu'][t], dtype=float), np.asarray(J['wc'][t], dtype=float)).ravel()
+
+    def _joint_basins(self, J, vect_t):
+        """Initial joint basins of the cells: EMD of the joint posteriors (_emd_basins) under the masses pi_t(u)
+        pi_t(c) (mass groups _joint_groups). Returns the level of the RNA grid seen alone (N,), the chromatin state (N,)
+        and the state of u (N,) of each cell."""
+        post = np.asarray(J['post'], dtype=float)
+        N, L, M = post.shape
+        masses = {t: self._joint_masses(J, t) for t in J['wu']}
+        idx = self._emd_basins(post.reshape(N, L * M), np.asarray(vect_t), masses, level_groups=self._joint_groups(J))
+        return J['view'].ravel()[idx], idx % M, idx // M
+
+    def _shared_basins(self, states, post_c, shared, vect_t, verb=True):
+        """Joint basins of the genes sharing a region (multiome), consistent on it: the state of each shared region of
+        shared per cell by EMD of its combined posterior (post_c (N, R, K)) under its mean posterior per time, then the
+        joint basins of each of its genes ({g: joint states with post, combos, regions}) by EMD of its joint posteriors
+        restricted to the states with the shared regions at these states, under their mean per time (basin_c, basin_u
+        of states updated). Returns the genes updated."""
+        if not shared:
+            return []
+        t = np.asarray(vect_t)
+        post_c = np.asarray(post_c, dtype=float)
+        state = {}
+        for r in shared:
+            P = np.maximum(post_c[:, r, :2], 1e-300)
+            masses = {x: P[t == x].mean(axis=0) for x in np.unique(t)}
+            state[r] = np.asarray(self._emd_basins(P, t, masses), dtype=int)
+        done = []
+        for g, ch in states.items():
+            regs = np.asarray(ch['regions'], dtype=int)
+            slots = [(j, int(r)) for j, r in enumerate(regs) if int(r) in state]
+            if not slots:
+                continue
+            ok = np.ones((len(t), len(ch['combos'])), bool)  # chromatin states consistent with the shared regions
+            for j, r in slots:
+                ok &= np.asarray(ch['combos'])[None, :, j] == state[r][:, None]
+            P = np.asarray(ch['post'], dtype=float) * ok[:, None, :]
+            P /= np.maximum(P.sum(axis=(1, 2), keepdims=True), 1e-300)
+            n, L, M = P.shape
+            flat = P.reshape(n, L * M)  # masses of the consistent states: their mean posterior per time
+            idx = np.asarray(self._emd_basins(flat, t, {x: flat[t == x].mean(axis=0) for x in np.unique(t)},
+                                              level_groups=self._joint_groups(ch)), dtype=int)
+            ch['basin_c'], ch['basin_u'] = idx % M, idx // M
+            done.append(g)
+        if verb:
+            print(f"[multiome] {len(shared)} region(s) shared by several genes: one posterior from all their genes, "
+                  "joint basins of the genes consistent on them")
+        return done
+
+    def _joint_target_pairs(self, g, J, pos, cells):
+        """Destination targets (tau_a, tau_b, pi, mix) (n, L M) of the joint states of gene g (positions pos (n, L M)
+        of their RNA levels) for the real cells cells: a transition state (l, m) goes to one of the stable levels its
+        chromatin allows (u g_m, u in {0, (mu,) 1}) around its position, prior of the rise _rise_prior at its position
+        between them; above g_m, to 0 or g_m with prior 1/2 (the RNA decays with the chromatin whatever u); None without
+        transitions or the option."""
+        if not self.transit_destination_targets or not J['transit'].any():
+            return None
+        n, S = pos.shape
+        M = len(J['gate'])
+        us = np.array([0.0] + ([] if J.get('mid') is None else [J['mid']]) + [1.0])
+        R = us[:, None] * np.tile(J['gate'], S // M)[None, :]  # reachable stable positions (K, S), increasing
+        K = len(us)
+        mix = np.broadcast_to(np.repeat(J['transit'], M)[None, :], (n, S))
+        k_lo = np.sum(R[None, :, :] <= pos[:, None, :] + 1e-12, axis=1) - 1  # highest reachable level below
+        above = k_lo < K - 1  # a reachable level above: the transition moves between k_lo and k_lo + 1
+        Rn = np.broadcast_to(R[None], (n, K, S))
+        lo = np.take_along_axis(Rn, np.clip(k_lo, 0, K - 1)[:, None, :], axis=1)[:, 0]
+        hi = np.take_along_axis(Rn, np.clip(k_lo + 1, 0, K - 1)[:, None, :], axis=1)[:, 0]
+        lo, hi = np.where(above, lo, 0.0), np.where(above, hi, R[-1][None, :])
+        tau_a, tau_b = np.where(mix, lo, pos), np.where(mix, hi, pos)
+        share = np.clip((pos - lo) / np.maximum(hi - lo, EPS), 0.0, 1.0)
+        pi = np.where(mix & above, self._rise_prior(share, cells, g), np.where(mix, 0.5, 0.0))
+        return tau_a, tau_b, pi, mix.copy()
+
+    def _hard_targets(self):
+        """Network targets (kon) of the basins of the real cells: their levels, or with transit_destination_targets
+        the targets of the modes they are going to."""
+        return self.modes if self.modes_target is None else self.modes_target
 
     def _set_mode_soft(self, cells, g, m_idx):
         """Forced mode m_idx (scalar, or one per cell) of gene g for the cells (KO/OV): soft mode and one-hot posteriors
@@ -2064,6 +2599,10 @@ class NetworkModel:
                                            else ks[g, top[ov_cells]])
             self._set_mode_soft(ko_cells, g, 0)
             self._set_mode_soft(ov_cells, g, top)
+            for cells in (ko_cells, ov_cells):  # destination targets: their forced mode
+                for arr in (self.modes_target, self.modes_soft_target):
+                    if arr is not None and np.any(cells):
+                        arr[cells, g] = self.modes[cells, g]
 
     def _posterior_modes(self, P, ks, vect_samples_id, samples_id):
         """Expected mode (normalised kon) of each cell and gene under the posteriors P (N, G, M) (one_hot_probas =
@@ -2078,8 +2617,8 @@ class NetworkModel:
         """
         Mixture fit with several samples (>= 2 in obs[sample_key]); with a single sample, identical to fit_mixture.
 
-        Each sample (>= min_cells_integration cells) gets its own mixture fit (CEM + soft EM; levels of the continuous
-        model). The reference sample is ref_sample_integration (a dataset_id), else the first
+        Each sample (>= min_cells_integration cells) gets its own mixture fit (levels of the continuous model). The
+        reference sample is ref_sample_integration (a dataset_id), else the first
         fitted sample; per gene, the first fitted sample where the gene is active when it is not active in the reference
         (select_genes_per_condition). With integrate_samples, the counts of every (sample, gene) pair are projected on
         the reference: each mode of the sample goes to the mode of the reference that best explains its cells
@@ -2432,14 +2971,6 @@ class NetworkModel:
         return pd.DataFrame(rows)
 
 
-    def _levels_rows(self, ks, samples=None):
-        """Levels (N or 1, G_genes, M) of the genes for each row: of its sample (samples: sample indices) with
-        per-sample mixtures, else shared."""
-        ks = np.asarray(ks, dtype=float)
-        if ks.ndim == 3:
-            return ks[np.minimum(np.asarray(samples, dtype=int), ks.shape[0] - 1)][:, self.n_stimuli:]
-        return ks[None, self.n_stimuli:]
-
     @staticmethod
     def _mode_bands(mu, levels):
         """Band (lo, hi, level) of the level nearest to mu (N, G) among levels (N or 1, G, M; sorted, padding repeats
@@ -2454,23 +2985,6 @@ class NetworkModel:
         hi = np.where(m[..., 0] < top[..., 0], (cur + nxt) / 2, np.inf)
         return lo, hi, cur
 
-    def adaptive_shrinkage(self, x, mu, raw=False, levels=None):
-        """Protein targets x scale_proteins: x (mRNA x s1, kon units) pulled to the mode mu with weight
-        1 / (1 + max(mu, x) mu) (high modes let the mRNA be high, low ones keep it near the mode); the modes only
-        without inference_mrnas_direct (raw: always shrunk). levels (N or 1, G, M) given: targets kept in the band of
-        their mode (_mode_bands, order of the modes kept), the mRNA itself below the lowest level and above the
-        highest one."""
-        if not (self.inference_mrnas_direct or raw):
-            return mu * self.scale_proteins
-        weight = 1 / (1 + (mu / (EPS + np.abs(x - mu)))**2)
-        res = x * (1 - weight) + mu * weight
-        if levels is not None:
-            lo, hi, lv = self._mode_bands(mu, levels)
-            free = ((res < lv) & np.isinf(lo)) | ((res > lv) & np.isinf(hi))  # outer sides of the extreme modes
-            res = np.where(free, res, np.clip(res, lo, hi))
-        return res * self.scale_proteins
-    
-    
     def adaptive_shrinkage_init(self, x, mu, levels=None, groups=None):
         """
         Initial proteins x scale_proteins, per group of cells (sample of per-sample mixtures; one group by default) and
@@ -2507,14 +3021,15 @@ class NetworkModel:
     
 
     def _bridge_d0(self):
-        """mRNA degradation rates of the bridges, floored at min_ratio x d1 (None without mrna_bridge)."""
+        """mRNA degradation rates of the bridges, floored at min_ratio x d1 (None without inference_mrnas_direct)."""
         return self._bridge_rates()[0]
 
     def _bridge_rates(self, s_idx=None, samples=None):
-        """(d0, d1 of production) of the mRNA bridges, d0 floored at min_ratio x d1 ((None, None) without mrna_bridge):
+        """(d0, d1 of production) of the mRNA bridges, d0 floored at min_ratio x d1 ((None, None) without
+        inference_mrnas_direct):
         common (G,), of sample s_idx (G,), or per row of sample indices samples (N, G), with the rates of each sample
         (d_samples, refine_in_loop per condition) when they exist."""
-        if not self.mrna_bridge:
+        if not self.inference_mrnas_direct:
             return None, None
         ns = self.n_stimuli
         of = lambda d: (np.maximum(d[0, ns:], self.min_ratio * d[1, ns:]), d[1, ns:].copy())
@@ -2532,7 +3047,8 @@ class NetworkModel:
                                       basal, inter, s1, ks, init_cells, R_opt_traj, to_keep_for_update, offset_init=[0],
                                       n_iter=1, N_full=[100], N_samples=[100], intensity_prior=10,
                                       real_cell_batches=None, batch_idx=None, sim_real_idx=None,
-                                      growth_only=False, observed=None, context=None, alpha_pool=None, reg_factor=1.0):
+                                      growth_only=False, observed=None, context=None, alpha_pool=None, reg_factor=1.0,
+                                      alpha_c_old=None):
         """
         Infer the protein trajectories when d1 is known and theta is not.
         reg_factor: factor of the entropic regularization of the OT (0.1 at the last iteration, max_iter).
@@ -2551,6 +3067,8 @@ class NetworkModel:
             timepoints are virtual (copies of its previous observed state).
         alpha_pool : dict or None (see _alpha_pool). Test set: the alphas are copied from the nearest
             training state of the same time and sample instead of the previous iteration's trajectories.
+        alpha_c_old : (T - 1, N_total, R) or None (multiome): switch fractions of the regions, used with alpha in the
+            flows (chromatin switches, _chrom_interp_active) and re-assigned with it, updated in place.
         """
 
         G = vect_rna.shape[1]
@@ -2661,6 +3179,9 @@ class NetworkModel:
                         prot_old_blk = y_prot_old[next_indices, ns:]
                         kon_old_blk = y_kon_old[next_indices, ns:]
                         alpha_old_blk = alpha_old[b, alpha_indices]
+                        # multiome: switch fractions and real cells (chromatin states) of the old trajectories
+                        ac_old_blk = None if alpha_c_old is None else alpha_c_old[b, alpha_indices].copy()
+                        real_old_blk = sim_real_idx[next_indices].copy()
                     else:
                         prot_old_blk = None
 
@@ -2678,12 +3199,9 @@ class NetworkModel:
                     if d0_br is not None:  # bridges: kon levels of the modes, mRNA in the same units
                         mode_init = kon_modified[current_indices, ns:] * self.scale_proteins
                         mode_end = self.modes[cell_idx, ns:] * self.scale_proteins
-                    else:
-                        lv_s = self._levels_rows(ks_s)  # bands of the modes of the sample
-                        mode_init = self.adaptive_shrinkage(rna_modified[current_indices, ns:] * s1_s,
-                                                            kon_modified[current_indices, ns:], levels=lv_s) / s1_s
-                        mode_end = self.adaptive_shrinkage(vect_rna[cell_idx, ns:] * s1_s, self.modes[cell_idx, ns:],
-                                                           levels=lv_s) / s1_s
+                    else:  # modes only, in mRNA units
+                        mode_init = kon_modified[current_indices, ns:] * self.scale_proteins / s1_s
+                        mode_end = self.modes[cell_idx, ns:] * self.scale_proteins / s1_s
 
                     basal_s = basal[min(s_idx, basal.shape[0] - 1)] if basal.ndim == 2 else basal
                     # Dilution at the birth rate of the real cell of the source before alpha, of the target after
@@ -2696,6 +3214,36 @@ class NetworkModel:
                     g_src_v, g_tgt_v = (np.ravel(self._growth(b_, r_)) if b_.shape[0] else np.zeros(0)
                                         for b_, r_ in ((b_src, sim_real_idx[current_indices]), (b_tgt, cell_idx)))
                     net_tau = self._ot_net_targets(cell_idx, s_idx, ks, kb_s)
+                    chrom_kw = self._chrom_ot_kwargs(
+                        sim_real_idx[current_indices], cell_idx, prot_modified[current_indices], times[b] - time,
+                        stim=np.asarray(self._stim_schedule.at(times[b], s_idx), dtype=float) * self.scale_proteins)
+                    diag = getattr(self, '_chrom_diag', None)
+                    if diag is not None and 'chrom_L0' in chrom_kw:  # diagnostics: raw network and chromatin terms
+                        chrom_kw['terms_out'] = np.zeros((2, len(current_indices), len(cell_idx)))
+                    collect = getattr(self, '_chrom_collect', None)
+                    if collect is not None and not growth_only:  # end proteins of every pair: soft plan (chromatin)
+                        chrom_kw['prot_out'] = np.zeros((len(current_indices), len(cell_idx), G - ns))
+                    factors = getattr(self, '_chrom_factors', None)
+                    if factors is not None and 'chrom_L0' in chrom_kw and not growth_only:  # scale of the chromatin term
+                        chrom_kw['chrom_factor_out'] = np.zeros(2)
+                    if 'chrom_L0' in chrom_kw:  # ratio of the scales smoothed over the iterations (per interval),
+                        # frozen once the chromatin terms are ramped in (_chrom_ratio_frozen)
+                        prev = getattr(self, '_chrom_ratio_ema', None) or {}
+                        chrom_kw['chrom_ratio_prev'] = float(prev.get((s_idx, t_idx, b), -1.0))
+                        chrom_kw['chrom_ratio_beta'] = 0.0 if self._chrom_ratio_frozen() else \
+                            float(self.chrom_ratio_smoothing)
+                    # multiome: chromatin switches of the regions inside the interval (alpha_c)
+                    chrom_sw = alpha_c_old is not None and self._chrom_interp_active()
+                    ac_init = alpha_c_old[t_idx, alpha_indices] if chrom_sw else None
+                    if chrom_sw:
+                        lay = self._chrom_layout()
+                        klow_s = self._chrom_klow(ks_s, [0], 1, s1_s, d0_br is not None)[0]
+                        chrom_kw.update(ci_ac=np.ascontiguousarray(ac_init, dtype=np.float64),
+                                        ci_c0=self._chrom_slots(sim_real_idx[current_indices]),
+                                        ci_c1=self._chrom_slots(cell_idx), ci_reg=lay['reg'], ci_dims=lay['dims'],
+                                        ci_gtab=lay['gtab'], ci_klow=np.ascontiguousarray(klow_s, dtype=np.float64),
+                                        ci_tr0=self._chrom_transit(sim_real_idx[current_indices]),
+                                        ci_tr1=self._chrom_transit(cell_idx))
                     pairwise_dist = my_otdistance(
                         kon_modified[current_indices, ns:], self.modes[cell_idx, ns:],
                         prot_init,
@@ -2715,26 +3263,40 @@ class NetworkModel:
                         mrna_dil=self.mrna_dilution_on(),
                         g_active=np.zeros(0) if self.gene_mask is None
                         else self.active_genes(s_idx)[ns:].astype(np.float64),
-                        spec=self._spec_grn(), **self._memory_ot_kw(s_idx, times[b] - time, b_tgt),
+                        spec=self._spec_grn(),
                         net_mode=cost_code(self._ot_metric()),
                         net_mid=np.ascontiguousarray(self._central_modes(ks, s_idx + 1)[s_idx, ns:]),
-                        **self._lik_ot_kw(cell_idx), tau_end2=net_tau[1],
+                        tau_end2=net_tau[1],
+                        gate_end=np.zeros((0, 0)) if self.cell_gates is None
+                        else np.ascontiguousarray(self._gates_now()[cell_idx, ns:], dtype=np.float64),
+                        cost_scaling=SCALINGS[self.ot_cost_scaling], scale_clip=float(self.ot_cost_clip),
+                        **self._fm_ot_kwargs(n_iter, context, kon_modified[current_indices, ns:], kb_s,
+                                             sim_real_idx[current_indices]),
+                        **chrom_kw,
                     )
 
                     delta_t = times[b] - time
                     src_real = sim_real_idx[current_indices]
+                    if 'chrom_factor_out' in chrom_kw:  # per unit of gene weight, as the stopping error (count_errors)
+                        factors.append(float(chrom_kw['chrom_factor_out'][0]) / max(float(np.sum(w_s)), 1e-12))
+                        self._chrom_ratio_raw.setdefault((s_idx, t_idx, b), []).append(
+                            float(chrom_kw['chrom_factor_out'][1]))
                     # Cost relative to the best source of each target (no target dropped for being poorly explained);
-                    # scale tmp = typical excess cost: entropic and unbalanced regularizations relative to it
+                    # scale tmp = typical excess cost (estimator ot_cost_scaling): entropic and unbalanced
+                    # regularizations and transition penalty relative to it
                     pairwise_dist = pairwise_dist - pairwise_dist.min(axis=0, keepdims=True)
-                    tmp = float(np.median(pairwise_dist))
-                    if tmp <= 1e-12:
-                        tmp = float(np.mean(pairwise_dist)) if np.mean(pairwise_dist) > 1e-12 else 1.0
+                    tmp = float(_term_scale(np.ascontiguousarray(pairwise_dist, dtype=np.float64),
+                                            SCALINGS[self.ot_cost_scaling], float(self.ot_cost_clip), True))
                     it_reg = n_iter if context is None else context['n_iter_reg']  # final training regularization
                     reg = max(self.init_entropic_noise * tmp * (1 / it_reg)**(1 - 1/it_reg), 1e-6 * tmp) * reg_factor
                     # Unbalanced relaxation: exponent of the target marginal fixed at its value for the regularization
                     # of min_n_loops (reg_m follows the annealed reg)
                     m_ref = max(self.min_n_loops, 1)
                     reg_ref = max(self.init_entropic_noise * tmp * (1 / m_ref)**(1 - 1/m_ref), 1e-6 * tmp)  # reg at min_n_loops
+                    if 'terms_out' in chrom_kw:  # spread over the sources of each target, median over the targets
+                        spread = lambda x: float(np.median(np.quantile(x, 0.9, axis=0) - np.quantile(x, 0.1, axis=0)))
+                        diag.append((spread(chrom_kw['terms_out'][0]), spread(chrom_kw['terms_out'][1]),
+                                     chrom_kw['chrom_scale'], tmp, reg))
 
                     # --- Transition constraint: split of each source type among the target types ---
                     blocks = self._transition_blocks(s_idx, sample, src_real, cell_idx, time, times[b], vect_t,
@@ -2775,6 +3337,17 @@ class NetworkModel:
                     # the growth along the step — see docs/advanced.md#net-proliferation-rate--default-behaviour.
                     mu, nu, reg_m = self._traj_marginals(src_real, cell_idx, delta_t, reg, tmp, reg_ref)
                     coupling = self._solve_ot(mu, nu, pairwise_dist, reg, reg_m, blocks=blocks)
+                    if diag:  # effective number of targets per source of the plan: exp(entropy of its rows)
+                        rp = np.maximum(coupling, 0.0) / np.maximum(coupling.sum(axis=1, keepdims=True), 1e-300)
+                        diag[-1] = diag[-1] + (float(np.mean(np.exp(-np.sum(rp * np.log(np.maximum(rp, 1e-300)),
+                                                                             axis=1)))),)
+                    if 'prot_out' in chrom_kw:  # multiome: pairs of the plan with their weights (chromatin fit, E-step)
+                        sp = self._chrom_soft_pairs(
+                            coupling, src_real, cell_idx, prot_modified[current_indices], chrom_kw['prot_out'],
+                            np.asarray(self._stim_schedule.at(times[b], s_idx), dtype=float) * self.scale_proteins,
+                            delta_t)
+                        if sp is not None:
+                            collect.append(sp)
 
                     # Draw one target per trajectory from its coupling row (inverse CDF)
                     cdf = np.cumsum(coupling, axis=1)
@@ -2798,7 +3371,17 @@ class NetworkModel:
                         br_args = (d1p_br, d0_src, d0_end, rate_src, rate_end, prot_init, x0, x1,
                                    mode_init * g_src, mode_end[m_idx] * g_tgt, alpha_init, alpha_b, delta_t)
                         next_prot = prot_bridge_end(*br_args)
-                        bridge_at = lambda tau: prot_bridge(*br_args, tau, next_prot)
+                        chrom_p = self._chrom_rows(
+                            src_real, tgt, ac_init, self._chrom_klow(ks_s, [0], N_sample,
+                                                                     s1_s, True),
+                            mode_init, mode_end[m_idx], g_src, g_tgt, rate_src, rate_end, s1_s, True, d1p=d1p_br,
+                            d00=d0_src, d01=d0_end, x0=x0, x1=x1, P1=None) if chrom_sw else None
+                        next_prot = prot_chrom_override(next_prot, chrom_p, alpha_init, alpha_b, prot_init, delta_t,
+                                                        delta_t)
+                        if chrom_p is not None:
+                            chrom_p['P1'] = next_prot
+                        bridge_at = lambda tau: prot_chrom_override(prot_bridge(*br_args, tau, next_prot), chrom_p,
+                                                                    alpha_init, alpha_b, prot_init, delta_t, tau)
                     elif b_tgt.shape[0] == 0:  # no dilution
                         rate_end, c_end, alpha_b = None, c_src, None
                         next_prot = find_next_prot(
@@ -2812,15 +3395,28 @@ class NetworkModel:
                         next_prot = find_next_prot_dilution(
                             rate_src, rate_end, prot_init, mode_init * c_src, mode_end[m_idx] * c_end, alpha_init, alpha_b,
                             s1_s, delta_t)
+                    if d0_br is None and chrom_sw:  # deterministic flows: genes with a changing region
+                        chrom_p = self._chrom_rows(
+                            src_real, tgt, ac_init, self._chrom_klow(ks_s, [0], N_sample,
+                                                                     s1_s, False),
+                            mode_init, mode_end[m_idx], c_src, c_end, rate_src, rate_end, s1_s, False,
+                            d1b=None if rate_end is None else rate_src - b_src[:, None])
+                        next_prot = prot_chrom_override(next_prot, chrom_p, alpha_init,
+                                                        alpha_init if alpha_b is None else alpha_b, prot_init, delta_t,
+                                                        delta_t)
+                    elif d0_br is None:
+                        chrom_p = None
 
                     # Timepoints missed by the sample inside the interval: proteins along the same flow
                     for k in range(t_idx + 1, b):
                         if d0_br is not None:
                             prot_modified[N_total * k + offset_init_s + np.arange(N_sample), ns:] = bridge_at(times[k] - time)
                             continue
-                        prot_modified[N_total * k + offset_init_s + np.arange(N_sample), ns:] = prot_along(
-                            rate_src, prot_init, mode_init * c_src, mode_end[m_idx] * c_end, alpha_init, s1_s,
-                            delta_t, times[k] - time, d1_end=rate_end, alpha_b=alpha_b)
+                        prot_modified[N_total * k + offset_init_s + np.arange(N_sample), ns:] = prot_chrom_override(
+                            prot_along(rate_src, prot_init, mode_init * c_src, mode_end[m_idx] * c_end, alpha_init, s1_s,
+                                       delta_t, times[k] - time, d1_end=rate_end, alpha_b=alpha_b),
+                            chrom_p, alpha_init, alpha_init if alpha_b is None else alpha_b, prot_init, delta_t,
+                            times[k] - time)
 
                     kon_modified[next_indices] = self.modes[tgt]
                     rna_modified[next_indices, ns:] = vect_rna[tgt, ns:]
@@ -2831,12 +3427,21 @@ class NetworkModel:
 
                     # Re-assign alpha from the nearest old trajectory of the block (kon and proteins, match_kon_weight)
                     if prot_old_blk is not None:
+                        # multiome: chromatin states (region levels of the real cells) in the matching too
+                        ac_on = ac_old_blk is not None
                         d_match = match_distance(next_prot, kon_modified[next_indices, ns:], prot_old_blk, kon_old_blk,
-                                                 self.match_kon_weight)
-                        alpha_modified[b, alpha_indices] = alpha_old_blk[np.argmin(d_match, axis=1)]
+                                                 self.match_kon_weight,
+                                                 chrom=self._region_levels(tgt) if ac_on else None,
+                                                 chrom_ref=self._region_levels(real_old_blk) if ac_on else None)
+                        nearest = np.argmin(d_match, axis=1)
+                        alpha_modified[b, alpha_indices] = alpha_old_blk[nearest]
+                        if ac_on:
+                            alpha_c_old[b, alpha_indices] = ac_old_blk[nearest]
                     elif alpha_pool is not None and next_t[s_idx][b] is not None:
                         alpha_modified[b, alpha_indices] = self._match_alpha(
                             alpha_pool, times[b], s_idx, next_prot, kon_modified[next_indices, ns:], G)
+                        if alpha_c_old is not None:  # test set: from the alphas of the same states
+                            alpha_c_old[b, alpha_indices] = self._init_alpha_c(alpha_modified[b, alpha_indices])
 
                 offset += N_full[s_idx]
 
@@ -2943,12 +3548,11 @@ class NetworkModel:
 
     def _d1_traj(self, d=None, s_idx=None):
         """Protein rates (G,) of the fit_network trajectories: d1_eff = d0 d1 / (d0 + d1) without inference_mrnas_direct
-        (trajectories on the modes: mean delay 1/d0 + 1/d1 of the mRNA-protein chain), else d1 (the shrunk modes,
-        read on the observed mRNA, already carry the delay); d1 with mrna_bridge (explicit mRNA). s_idx: rates of that
-        sample (d_samples, refine_in_loop per condition)."""
+        (trajectories on the modes: mean delay 1/d0 + 1/d1 of the mRNA-protein chain), d1 with it (explicit mRNA of the
+        bridges). s_idx: rates of that sample (d_samples, refine_in_loop per condition)."""
         if d is None:
             d = self.d if self.d_samples is None or s_idx is None else self.d_samples[min(int(s_idx), len(self.d_samples) - 1)]
-        if self.inference_mrnas_direct or self.mrna_bridge:
+        if self.inference_mrnas_direct:
             return d[1].copy()
         return d[0] * d[1] / (d[0] + d[1])
 
@@ -3161,31 +3765,83 @@ class NetworkModel:
                     if 'growth_beta_names' in f else {}
                 self.growth_beta_pooled = float(f['growth_beta_pooled']) if 'growth_beta_pooled' in f else 0.0
 
-    def _sim_prot(self, prot=None):
-        """Proteins (default self.prot) in the units of the network of the simulations: divided by prot_factor."""
-        P = np.asarray(self.prot if prot is None else prot, dtype=float)
-        return P if self.prot_factor is None else P / np.asarray(self.prot_factor, dtype=float)[None, :]
+    def _sim_prot(self):
+        """Trajectory proteins of the simulations and of the proliferation MLP: the unitary reference proteins of the
+        refine SDE (prot_ref) when it used them, else self.prot."""
+        ref = getattr(self, 'prot_ref', None)
+        if ref is not None and len(ref) == len(self.prot):
+            return np.asarray(ref, dtype=float)
+        return np.asarray(self.prot, dtype=float)
 
-    def save_prot_factor(self, cardamom_dir):
-        """Factor of the proteins of the simulations (cardamomOT/prot_factor_simul.npy), removed when None."""
-        path = os.path.join(cardamom_dir, 'prot_factor_simul.npy')
-        if self.prot_factor is not None:
-            np.save(path, np.asarray(self.prot_factor, dtype=float))
+    def save_prot_ref(self, cardamom_dir):
+        """Unitary reference proteins of the simulations (cardamomOT/data_prot_ref.npy), removed when None. Own file:
+        data_prot_simul.npy is the output of simulate_network, whose rows are not the trajectory states."""
+        path = os.path.join(cardamom_dir, PROT_REF_FILE)
+        if self.prot_ref is not None:
+            np.save(path, np.asarray(self.prot_ref, dtype=float))
         elif os.path.exists(path):
             os.remove(path)
 
-    def load_prot_factor(self, cardamom_dir):
-        """Factor of the proteins of the simulations saved by infer_network_simul (None if absent)."""
-        path = os.path.join(cardamom_dir, 'prot_factor_simul.npy')
-        self.prot_factor = np.load(path) if os.path.exists(path) else None
+    def load_prot_ref(self, cardamom_dir):
+        """Unitary reference proteins of the training trajectories saved by infer_network_simul (None if absent)."""
+        path = os.path.join(cardamom_dir, PROT_REF_FILE)
+        self.prot_ref = np.load(path) if os.path.exists(path) else None
+        if self.prot_ref is None:
+            print(f"[load_prot_ref] No {PROT_REF_FILE}: simulations from the trajectory proteins of fit_network")
 
     def load_chromatin(self, cardamom_dir):
-        """Chromatin regions of the simulations (self.chromatin) from chromatin_simul.npz, if present."""
+        """Chromatin regions of the simulations (self.chromatin) from chromatin_simul.npz, if present; else (multiome)
+        the chromatin network of the refinement (chromatin_network_simul.npz, load_chrom_net) with the regions of the
+        mixture (chromatin_mixture.npz) and the real cells of the trajectory states (initial levels)."""
         path = os.path.join(cardamom_dir, 'chromatin_simul.npz')
         if os.path.exists(path):
             with np.load(path, allow_pickle=False) as f:
                 self.chromatin = {k: f[k] for k in f.files}
             print(f"[CardamomOT] Chromatin regions of the simulations: {self.chromatin['w'].shape[1]} (chromatin_simul.npz)")
+            return
+        if not os.path.exists(os.path.join(cardamom_dir, 'chromatin_network_simul.npz')):
+            return
+        from ..multiome import load_chromatin_regions
+        regions = load_chromatin_regions(cardamom_dir)
+        if regions is None:
+            return
+        self.chrom_regions = regions
+        self.load_chrom_net(cardamom_dir, simul=True)
+        idx = os.path.join(cardamom_dir, 'data_traj_real_idx.npy')
+        if getattr(self, 'traj_real_idx', None) is None and os.path.exists(idx):
+            self.traj_real_idx = np.load(idx)
+        print(f"[CardamomOT] Chromatin of the simulations: inferred network of {int(np.sum(self.chrom_net['fitted']))} "
+              "regions (chromatin_network_simul.npz)")
+
+    def save_chrom_net(self, cardamom_dir, simul=False):
+        """Chromatin network (multiome) in chromatin_network.npz, or with simul that of the refinement with its speeds
+        and scales per interval in chromatin_network_simul.npz; the file removed without a network."""
+        path = os.path.join(cardamom_dir, 'chromatin_network_simul.npz' if simul else 'chromatin_network.npz')
+        if self.chrom_net is None:
+            if os.path.exists(path):
+                os.remove(path)
+            return
+        extra = {} if not simul or self.chrom_kbar_t is None else dict(kbar_t=self.chrom_kbar_t,
+                                                                         scale_t=self.chrom_scale_t)
+        np.savez(path, modules=np.asarray(self.chrom_regions['modules'], dtype=str), **extra,
+                 **{k: np.asarray(v) for k, v in self.chrom_net.items() if v is not None})
+
+    def load_chrom_net(self, cardamom_dir, simul=False):
+        """Chromatin network of save_chrom_net (simul: that of the refinement, with chrom_kbar_t, chrom_scale_t); False
+        without the file."""
+        path = os.path.join(cardamom_dir, 'chromatin_network_simul.npz' if simul else 'chromatin_network.npz')
+        if not os.path.exists(path):
+            return False
+        with np.load(path, allow_pickle=False) as f:
+            z = {k: f[k] for k in f.files}
+        if 'modules' not in z:
+            raise ValueError(f"{os.path.basename(path)} predates the chromatin modules: rerun the inference")
+        if self.chrom_regions is not None and list(z.pop('modules')) != list(self.chrom_regions['modules']):
+            raise ValueError(f"{os.path.basename(path)} and the modules of the mixture differ: rerun the inference")
+        z.pop('modules', None)
+        self.chrom_kbar_t, self.chrom_scale_t = z.pop('kbar_t', None), z.pop('scale_t', None)
+        self.chrom_net = {k: (v.item() if v.ndim == 0 else v) for k, v in z.items()}
+        return True
 
     def _state_birth(self, verb=False):
         """
@@ -3243,8 +3899,9 @@ class NetworkModel:
                         break
         f_T = 1.0 if np.isinf(w) else w * log_G / (w * log_G + reg_ref)
         base = self._transition_matrix(s_idx)
+        # raw stimulus part (0 on the unknown rates)
         info = dict(rates=r_types, Q=Q, base=base, dt=t_to - t_from, penalty=w * log_G,
-                    stim=Q_raw - (0.0 if base is None else np.asarray(base, dtype=float)))  # raw stimulus part
+                    stim=np.nan_to_num(Q_raw - (0.0 if base is None else np.asarray(base, dtype=float))))
         return idx[src_real], idx[cell_idx], forward_split(Q, r_types, t_to - t_from), f_T, info
 
     def _solve_ot(self, mu, nu, C, reg, reg_m=None, blocks=None):
@@ -3382,10 +4039,10 @@ class NetworkModel:
     def _fit_theta_averaged(self, fit_fn, times_vec, samples_vec, labels, n_params, valid=None):
         """
         Theta from fit_fn(sels) (one fit per sub-sample, run jointly) on sub-samples of
-        _network_batch_size(n_params) trajectory states,
+        _network_batch_size(n_params) trajectory states (at most half of them),
         stratified by (time, sample) and cell type (labels, if not None). Mean over
-        disjoint sub-samples covering every state (at least 5, overlapping then); a single fit when one sub-sample
-        holds every state.
+        disjoint sub-samples covering every state (at least network_min_batches, overlapping then); a single fit on
+        every state with network_batches False.
         Returns (basal, inter, basal_tmp, inter_tmp).
         """
         sels = self._network_subsamples(times_vec, samples_vec, labels, n_params, valid=valid)
@@ -3393,14 +4050,48 @@ class NetworkModel:
         self._last_fits = (len(samples_vec), sels, fits)  # sub-sample fits of this update (EBIC pruning)
         return self._mean_fit(fits)
 
+    def _regulator_cap(self):
+        """Hard cap of the regulators of each target after every network fit, before the EBIC pruning too
+        (network_bic_max_regulators, ties of network_bic_tie): dict(max_regulators, tie), None when off or with
+        hard_forcing_ref (structure imposed)."""
+        if self.network_bic_max_regulators is None or self.hard_forcing_ref:
+            return None
+        return dict(max_regulators=int(self.network_bic_max_regulators), tie=self.network_bic_tie)
+
+    def _cap_network(self, inter):
+        """inter (G, G) or (n_samples, G, G) with each target restricted to its network_bic_max_regulators strongest
+        regulators (cap_regulators: anchor and signed priors kept, not counted); per sample slice when the network
+        conditions are fitted apart (network_condition_pen = 0, no mixed model), else on the largest |theta| over
+        them."""
+        from ..inference.network import cap_regulators
+        cap = self._regulator_cap()
+        if cap is None or inter is None or np.ndim(inter) not in (2, 3):
+            return inter
+        inter = np.array(inter, dtype=float, copy=True)
+        G = inter.shape[-1]
+        ref = None if self.ref_network is None else np.asarray(self.ref_network, dtype=float)
+        apart = np.ndim(inter) == 3 and self.network_condition_pen == 0 and self._mixed_prior() is None
+        for g in range(G):
+            ref_g = None if ref is None else ref[:, g]
+            cols = [inter[s, :, g] for s in range(inter.shape[0])] if apart else [inter[..., g]]
+            capped = [cap_regulators(c, g, G, ref_g, self.seuil_min_network_intensity, cap['max_regulators'],
+                                     cap['tie']) for c in cols]
+            if apart:
+                inter[:, :, g] = np.stack(capped)
+            else:
+                inter[..., g] = capped[0]
+        return inter
+
     def _mean_fit(self, fits):
         """(basal, inter, basal_tmp, inter_tmp): mean of the fits on the sub-samples (NaN: condition absent from a
         sub-sample, see _network_subsamples); in inter (after the core fit and the refinement), the edges with |theta| <
         seuil_min_network_intensity set to 0 (absent edges for every use of the network; the next fit may bring them
-        back); inter_tmp (core fit, diagnostics) left as fitted. Their first-fit supports raise _support_max."""
+        back), then each target capped at network_bic_max_regulators (_cap_network: the sub-sample fits may differ in
+        their supports); inter_tmp (core fit, diagnostics) left as fitted. Their first-fit supports raise _support_max."""
         self._note_support(fits)
         out = [np.nanmean([f[i] for f in fits], axis=0) for i in range(4)]
         out[1] = np.where(np.abs(out[1]) < self.seuil_min_network_intensity, 0.0, out[1])  # NaN kept
+        out[1] = self._cap_network(out[1])
         if len(fits[0]) > 5 and fits[0][5] is not None:  # mixed model
             self.mixed_z = np.mean([f[5][1] for f in fits], axis=0)
         return tuple(out)
@@ -3408,7 +4099,8 @@ class NetworkModel:
     def _network_subsamples(self, times_vec, samples_vec, labels, n_params, valid=None):
         """Disjoint sub-samples (index arrays) of the network fits, see _fit_theta_averaged. n_params {condition:
         count} (conditions fitted apart): the sub-samples of each condition are drawn alone, as if it were inferred
-        alone, and the k-th sub-sample holds the k-th one of every condition that has one."""
+        alone, and the k-th sub-sample holds the k-th one of every condition that has one. network_batches False: a
+        single one, every state."""
         if isinstance(n_params, dict):
             cond_rows = np.asarray(self.sample_conditions)[np.asarray(samples_vec, dtype=int)]
             keep = np.ones(len(times_vec), bool) if valid is None else np.asarray(valid, dtype=bool)
@@ -3421,13 +4113,20 @@ class NetworkModel:
             sels = [np.concatenate([s[k] for s in per_c if k < len(s)]) for k in range(max(len(s) for s in per_c))]
             self._net_batch_info = (int(np.mean([i[0] for i in info])), len(sels), int(sum(i[2] for i in info)))
             return sels
-        batch_size = self._network_batch_size(n_params)
         # Virtual states (time not observed for their sample) are left out
         rows = np.arange(len(times_vec)) if valid is None else np.flatnonzero(valid)
+        if not self.network_batches:  # one fit on every state
+            self._net_batch_info = (len(rows), 1, len(rows))
+            return [rows]
         times_vec, samples_vec = np.asarray(times_vec)[rows], np.asarray(samples_vec)[rows]
         labels = None if labels is None else np.asarray(labels)[rows]
-        # Disjoint sub-samples covering every state (at least 5, overlapping then; a single one if it holds them all)
-        sels, _ = grouped_partition([times_vec, samples_vec], batch_size, None, labels, min_parts=5)
+        # At most half of the states per sub-sample (the quota of each (time, sample) group rounded up by
+        # grouped_partition: one row per group taken off), at least network_min_batches sub-samples
+        n_groups = len(np.unique(np.stack([times_vec, samples_vec], axis=1), axis=0))
+        batch_size = min(self._network_batch_size(n_params), max(1, len(rows) // 2 - n_groups))
+        # Disjoint sub-samples covering every state (at least network_min_batches, overlapping then)
+        sels, _ = grouped_partition([times_vec, samples_vec], batch_size, None, labels,
+                                    min_parts=max(int(self.network_min_batches), 1))
         sels = [rows[sel] for sel in sels]
         self._net_batch_info = (int(np.mean([len(sel) for sel in sels])), len(sels), len(times_vec))  # for the iteration log
         return sels
@@ -3537,34 +4236,19 @@ class NetworkModel:
         self._ml_first = None  # family of each target at the end of the window of the base form
         self.model_learning_history = []
 
-    def _sigma_bar(self, y_prot, mem, ks, inter, basal, samples_id, samples_data, sigma_spec=None):
-        """sigma (n, G_tot) at the states y_prot, averaged on the mRNA memory of each target if mem (PathProt of the same
-        rows, targets_accounting_late_mrna) is given."""
+    def _sigma_bar(self, y_prot, ks, inter, basal, samples_id, samples_data, sigma_spec=None):
+        """sigma (n, G_tot) at the states y_prot (position between the extreme modes of the sample of each row)."""
         kb = sigmoid_amplitudes(ks)
         kb = kb[np.searchsorted(np.asarray(samples_id), np.asarray(samples_data))] if np.ndim(ks) == 3 else kb[None]
-        sig_of = lambda Y, q: sigmoid_target(self._kon_ref_per_sample(
-            Y, ks, inter, basal, samples_id=samples_id, samples_data=samples_data, sigma_spec=sigma_spec),
-            kb[..., 0], kb[..., 1])
-        if mem is None:
-            return sig_of(y_prot, 0)
-        # Each term on the rows where it has a weight (e.g. a single lagged node: the end state of the first rows only)
-        out = np.zeros((len(y_prot), y_prot.shape[1]))
-        terms = [(mem.weights[:, 0], y_prot)] + [(mem.weights[:, q + 1], mem.nodes[:, q]) for q in range(mem.nodes.shape[1])]
-        for q, (w, Y) in enumerate(terms):
-            rows = np.flatnonzero(np.max(w, axis=1) > 0)
-            if len(rows) == len(y_prot):
-                out += w * sig_of(Y, q)
-            elif len(rows):
-                sub = self._sigma_bar(Y[rows], None, ks, inter, basal, samples_id, np.asarray(samples_data)[rows],
-                                      sigma_spec)
-                out[rows] += w[rows] * sub
-        return np.clip(out, 0.0, 1.0)
+        return sigmoid_target(self._kon_ref_per_sample(y_prot, ks, inter, basal, samples_id=samples_id,
+                                                       samples_data=samples_data, sigma_spec=sigma_spec),
+                              kb[..., 0], kb[..., 1])
 
-    def _kon_read(self, y_prot, mem, ks, inter, basal, samples_id, samples_data):
-        """kon (n, G_tot) read on the mRNA: sigma along the mRNA memory mem (_sigma_bar) between the bounds of the
-        sigmoid of the sample of each row (stimuli columns: those of y_prot)."""
+    def _kon_read(self, y_prot, ks, inter, basal, samples_id, samples_data):
+        """kon (n, G_tot) of the network at the states y_prot, between the bounds of the sigmoid of the sample of each
+        row (stimuli columns: those of y_prot)."""
         ns = self.n_stimuli
-        sig = self._sigma_bar(y_prot, mem, ks, inter, basal, samples_id, samples_data)
+        sig = self._sigma_bar(y_prot, ks, inter, basal, samples_id, samples_data)
         kb = sigmoid_amplitudes(ks)
         kb = kb[np.searchsorted(np.asarray(samples_id), np.asarray(samples_data))] if np.ndim(ks) == 3 else kb[None]
         kon = np.array(y_prot, dtype=float)
@@ -3595,45 +4279,56 @@ class NetworkModel:
         return loglik, np.ascontiguousarray(tau)
 
     @staticmethod
-    def _marginal_nll(sig, loglik, tau, kappa, code=0, mid=None):
+    def _marginal_nll(sig, loglik, tau, kappa, code=0, mid=None, pairs=None, gates=None):
         """Negative log-likelihood (n, G_tot) of the counts under the network prior on the levels, -log sum_l
         exp(loglik_l) p(l | sigma), p(l | sigma) proportional to exp(-kappa KL(tau_l || sigma)) on the levels of the
         gene (Bernoulli of sigma with two levels, kappa = 1), or with the network cost of code (_prior_code, the prior
-        of the basin updates; central modes mid (n, G_tot) for the ordinal cost)."""
+        of the basin updates; central modes mid (n, G_tot) for the ordinal cost); pairs (tau_a, tau_b, pi, mix) (n,
+        G_tot, L): levels with one of two targets (_target_pairs_rows), at the soft-min of their costs (_two_target_terms).
+        gates (n, G_tot, L) (multiome, gates of the levels): gate x the cost against the targets of sigma tau / gate."""
         from scipy.special import logsumexp
         sig_b = np.ascontiguousarray(np.broadcast_to(np.asarray(sig, dtype=float)[..., None], tau.shape)).ravel()
         mid_b = None if mid is None else np.broadcast_to(np.asarray(mid, dtype=float)[..., None], tau.shape).ravel()
-        kl = cost_any(sig_b, np.ascontiguousarray(tau, dtype=float).ravel(), code, mid_b).reshape(tau.shape)
-        logp = np.where(np.isfinite(loglik), -np.asarray(kappa, dtype=float)[..., None] * kl, -np.inf)
+        g_b = None if gates is None else np.ascontiguousarray(np.broadcast_to(gates, tau.shape), dtype=float).ravel()
+        cost = lambda t: cost_any(sig_b, np.ascontiguousarray(t, dtype=float).ravel(), code, mid_b,
+                                  gate=g_b).reshape(tau.shape)
+        lam = np.asarray(kappa, dtype=float)[..., None]
+        net = lam * cost(tau) if pairs is None else \
+            NetworkModel._two_target_terms(lam, cost(pairs[0]), cost(pairs[1]), pairs[2], pairs[3])[0]
+        logp = np.where(np.isfinite(loglik), -net, -np.inf)
         logp = logp - logsumexp(logp, axis=2, keepdims=True)
         return -logsumexp(loglik + logp, axis=2)
 
-    def _family_score(self, fit, sels, spec, y_prot, y_samples, y_real, ks, sample_idx, mem=None):
+    def _family_score(self, fit, sels, spec, y_prot, y_samples, y_real, ks, sample_idx, learned=None):
         """Score (G_tot,) of each target on all the data: the mean fit (basal, inter) of a family, with the edge
-        thresholds of spec, on every state of the sub-samples with a real cell (sigma averaged on the mRNA memory with
-        mem), model_learning_score: 'marginal', negative log-likelihood of the counts of their real cells under the
+        thresholds of spec, on every state of the sub-samples with a real cell, model_learning_score: 'marginal', negative log-likelihood of the counts of their real cells under the
         network prior on the levels (_marginal_nll); 'ce', data term of the network fit (fit_network_cost) against
         the expected levels under the
         current posteriors (the basin levels with one_hot_probas: Q function of the classification EM); mean per
         state. With model_learning_threshold_bic, + (k / 2) log N / N for the k learned edge thresholds of an exact
-        Herbach target (N states). The validation of the whole model is the test set."""
+        Herbach target (N states): its kept edges whose thresholds the fits learned (learned (G_tot, G_tot)
+        [target, regulator]: share of the sub-samples; the anchor of the refits keeps its threshold). The validation of
+        the whole model is the test set."""
         rows = np.concatenate(sels)
         rows = rows[y_real[rows] >= 0]
         # States of the samples the fit has (a condition fitted apart may be absent from every sub-sample)
         rows = rows[np.isfinite(np.asarray(fit[0])[np.asarray(y_samples[rows], dtype=int)]).all(axis=1)]
         if not len(rows):
             return np.full(y_prot.shape[1], np.inf)
-        sig = self._sigma_bar(y_prot[rows], None if mem is None else mem.select_cells(rows), ks, fit[1], fit[0],
-                              sample_idx, y_samples[rows], sigma_spec=spec)
+        sig = self._sigma_bar(y_prot[rows], ks, fit[1], fit[0], sample_idx, y_samples[rows], sigma_spec=spec)
+        gates = self._gates_of(y_real[rows])  # multiome: targets of sigma, the gates weigh the costs
         if self.model_learning_score == 'marginal':
             marg, cells = self._ml_levels, y_real[rows]
             mid = self._central_modes(ks, self._n_central(ks))
             mid = mid[np.minimum(np.asarray(y_samples[rows], dtype=int), len(mid) - 1)]
+            # Targets of the levels of each real cell (transitions with destination targets, chromatin)
+            pairs = self._target_pairs_rows(cells, np.asarray(y_samples[rows], dtype=int), ks, marg[1][cells])
             nll = self._marginal_nll(sig, marg[0][cells], marg[1][cells], self._net_kappa[cells], self._prior_code(),
-                                     mid)
+                                     mid, pairs, gates=self._level_gates_rows(cells, marg[1].shape[2], mixture=True))
         else:
             kb = self._ml_kb_cells
-            tau = sigmoid_target(self.modes if self.modes_soft is None else self.modes_soft, kb[..., 0], kb[..., 1])
+            soft = self.modes_soft if self.modes_soft_target is None else self.modes_soft_target
+            tau = sigmoid_target(self._hard_targets() if self.modes_soft is None else soft, kb[..., 0], kb[..., 1])
             mid = self._central_modes(ks, self._n_central(ks))
             mid = mid[np.minimum(np.asarray(y_samples[rows], dtype=int), len(mid) - 1)]
             if self._prior_code() == 2 and not self.one_hot_probas and self.posteriors_soft is not None:
@@ -3642,21 +4337,22 @@ class NetworkModel:
                 u1, u2 = self._warped_targets(self.modes[cells], cells, y_samples[rows], ks, lam=0.0)
                 nll = ordinal_cost_w(*(np.ascontiguousarray(a, dtype=float).ravel() for a in (sig, u1, u2, mid))
                                      ).reshape(np.shape(sig))
+                nll = nll if gates is None else nll * gates
             else:
-                nll = cost_any(sig, tau[y_real[rows]], self._prior_code(), mid)
+                nll = cost_any(sig, tau[y_real[rows]], self._prior_code(), mid, gate=gates)
         score = nll.mean(axis=0)
         if self.model_learning_threshold_bic and self.herbach_threshold_sd and spec is not None:
             inter = np.asarray(fit[1], dtype=float)
             inter = np.nanmean(inter, axis=0) if inter.ndim == 3 else inter
             kept = np.abs(inter) >= self.seuil_min_network_intensity
-            np.fill_diagonal(kept, False)  # self-regulations keep their threshold
+            n_thr = kept.sum(axis=0) - np.diag(kept) if learned is None else np.sum(kept * learned.T, axis=0)
             exact = spec[:, SPEC_PHI] == PHI_HERBACH
             N = len(rows)
-            score = score + np.where(exact, kept.sum(axis=0) * 0.5 * np.log(N) / N, 0.0)
+            score = score + np.where(exact, n_thr * 0.5 * np.log(N) / N, 0.0)
         return score
 
     def _select_sigma_families(self, fit_on_spec, sels, basal_start, inter_start, y_prot, y_samples, y_real,
-                               ks, sample_idx, n_iter, verb=True, mem=None):
+                               ks, sample_idx, n_iter, verb=True):
         """
         Model learning of the GRN sigma at one network update, in two windows (_model_learning_window). Window of the
         base form [start, freeze): the candidates of the base Herbach form (first of model_learning_herbach_form, one
@@ -3705,7 +4401,9 @@ class NetworkModel:
             fits = fit_on_spec(spec_c, b0, i0)(sels)  # learns the edge thresholds of the exact targets in spec_c
             means[key] = self._mean_fit(fits)
             self._ml_theta[key], self._ml_thresh[key], specs[key] = means[key][:2], edge_thresholds(spec_c).copy(), spec_c
-            sc = self._family_score(means[key], sels, spec_c, y_prot, y_samples, y_real, ks, sample_idx, mem=mem)
+            thr_fits = [np.isfinite(f[4]) for f in fits if f[4] is not None]  # thresholds learned per sub-sample
+            sc = self._family_score(means[key], sels, spec_c, y_prot, y_samples, y_real, ks, sample_idx,
+                                    learned=np.mean(thr_fits, axis=0) if thr_fits else None)
             for g in np.flatnonzero(movable):
                 if allowed[fam[g], g]:
                     scores[fam[g], g], src[(fam[g], g)] = sc[g], key
@@ -3790,6 +4488,10 @@ class NetworkModel:
         # (test set: those of the calibrated assignment, set by _assign_calibrated_basins)
         if context is None:
             self.modes_soft, self.posteriors_soft = None, None
+            self.modes_target, self.modes_soft_target, self.level_targets = None, None, None
+        self._traj_moves = None  # destination targets: moves of the trajectories of the real cells
+        if self.transit_destination_targets and self.weight_network_distribution:
+            raise ValueError("transit_destination_targets is not compatible with weight_network_distribution")
         if context is None and not self.one_hot_probas and self.proba_init is not None:
             self.posteriors_soft = self.proba_init / np.maximum(self.proba_init.sum(axis=2, keepdims=True), EPS)
             self.modes_soft = self.modes.copy()
@@ -3822,15 +4524,14 @@ class NetworkModel:
             self._net_kappa = np.ones(self.proba_init.shape[:2])
             self._ml_levels = self._level_likelihoods(ks, vect_t, vect_samples_id, samples_id) \
                 if self.model_learning_score == 'marginal' else None
-        # Likelihoods and positions of the levels of the real cells for the likelihood and ordinal network costs, and the
-        # precision of the prior (updated by the basins)
-        self._lik_on = context is not None  # test set: the likelihood in the OT as at the end of the training
+        # Likelihoods and positions of the levels of the real cells for kappa_estimation = 'likelihood', and the precision
+        # of the prior (updated by the basins)
         self._max_bound_now = None  # bound of the refinement corrections: refine_max_bound until the loop sets it
         self._support_max = 0  # largest first-fit support of a target (_effective_regulators), raised by every fit
         self._lev_cells = None
         self._cell_s = np.searchsorted(np.asarray(samples_id), vect_samples_id) if np.ndim(ks) == 3 else \
             np.zeros(len(vect_samples_id), int)  # sample of each real cell
-        if self._fit_likelihood() or self.fit_network_cost == 'ordinal' or self.kappa_estimation == 'likelihood':
+        if self.kappa_estimation == 'likelihood':
             self._lev_cells = getattr(self, '_ml_levels', None) if model_learning and \
                 getattr(self, '_ml_levels', None) is not None else \
                 self._level_likelihoods(ks, vect_t, vect_samples_id, samples_id)
@@ -3839,10 +4540,12 @@ class NetworkModel:
         return ramp_targets, model_learning, ml_start, ml_freeze
 
     def _update_basins(self, kon_vector_formodes, to_keep_for_update, vect_t, vect_samples_id, times, samples_id,
-                       ks, n_iter, kov_cell_mask=None, weight_prob=None, it_shift=0):
+                       ks, n_iter, kov_cell_mask=None, weight_prob=None, it_shift=0, freeze_u=False, freeze_c=False):
         """E-step: basins, modes and (one_hot_probas = False) soft posteriors of the real cells given the kon
         kon_vector_formodes predicted by the network on their proteins; it_shift: shift of the iteration of the OT
-        (loop_trajectories), for the schedule of the gene weights."""
+        (loop_trajectories), for the schedule of the gene weights. freeze_u (GRN frozen): the basins of the genes
+        without regions kept, those of the genes with regions at their current states of u (the chromatin states
+        reassigned); freeze_c (chromatin network frozen): the chromatin states of the joint basins kept."""
         ns, G_tot = self.n_stimuli, kon_vector_formodes.shape[1]
         # --- Update modes ---
         n_cells = self.proba_init.shape[0]
@@ -3872,16 +4575,121 @@ class NetworkModel:
         kappa_ml = self.kappa_estimation == 'likelihood' and lev_b is not None and len(lev_b[0]) == n_cells
         u_b = self._schedule_u(n_iter + it_shift)
 
-        def basin_costs(proba, keep, kappa, kl, wg):
+        # Targets of the levels other than their positions: destination targets of the transitions
+        tgt_on = self.transit_destination_targets
+        # Multiome: joint states (u, c) of the genes with regions, gates of the network targets (precision kappa)
+        joint, gates_b = self.joint_states or {}, self._gates_now()
+        if joint and len(groups_s) > 1:
+            raise ValueError("multiome: per-sample mixtures are not handled")
+
+        def basin_costs(proba, keep, kappa, kl, wg, pairs=None):
             # EMD basins: network term ramped (weight_prob) and weighted per gene, as a label set by the network
             # would lock in; soft posteriors: network term at full weight (E-step), so that the cells whose counts
-            # do not discriminate the modes follow the network instead of the mean of their time
+            # do not discriminate the modes follow the network instead of the mean of their time. pairs (C_a, C_b,
+            # pi, mix): levels with one of two targets, at the soft-min of their costs, with the posterior weight of
+            # the second target at each weight
             log_p = -np.log(proba)
-            dist = np.clip(log_p + (1 - weight_prob) * keep * kappa * wg * kl, 0, 100)
-            soft = None if self.one_hot_probas else np.clip(log_p + keep * kappa * kl, 0, 100)
-            return dist, soft
+            lam_e = (1 - weight_prob) * keep * kappa * wg
+            net_e, b_e = (lam_e * kl, None) if pairs is None else self._two_target_terms(lam_e, *pairs)
+            dist = np.clip(log_p + net_e, 0, 100)
+            if self.one_hot_probas:
+                return dist, None, b_e, None
+            lam_s = keep * kappa
+            net_s, b_s = (lam_s * kl, None) if pairs is None else self._two_target_terms(lam_s, *pairs)
+            return dist, np.clip(log_p + net_s, 0, 100), b_e, b_s
 
-        def run_main_loop_for_gene(g, temporal=self.temporal_basins):
+        def joint_assign(g, J, indices, t_i, obj_i, kappa_i, mid_g, hold=None):
+            # Joint states (u, c), state l M + m: EMD of the joint posteriors under pi_t(u) pi_t(c), network term of each
+            # state weighted by the gate of its chromatin (gate x C(sigma, u), u = RNA position / gate); hold (n_i, M)
+            # bool: chromatin states allowed (shared regions at the states of their first gene)
+            post = np.asarray(J['post'][indices], dtype=float)
+            n_i, L, M = post.shape
+            l_s = obj_i.shape[1]
+            vflat, gflat = J['view'].ravel(), np.tile(J['gate'], L)
+            P = np.maximum(post.reshape(n_i, L * M), 1e-300)
+            t_c = vect_t[indices]
+            pi_t = self._joint_masses(J, t_i) if t_i is not None else np.sum(
+                [self._joint_masses(J, t) * np.mean(t_c == t) for t in np.unique(t_c)], axis=0)
+            nu = self._target_masses(P, pi_t)
+            groups = self._joint_groups(J)
+            if groups is not None:  # likelihoods of the states: the network distributes the cells within a transition
+                P = P / np.maximum(np.stack([self._joint_masses(J, t) for t in t_c]), EPS)
+            P = P / np.max(P, axis=1, keepdims=True)
+            obj_j = obj_i[:, vflat]
+            kon_i = kon_vector_formodes[indices, g]
+            gates = np.broadcast_to(gflat, (n_i, L * M))
+            kl, wg = self._mode_network_cost(kon_i, obj_j, code_b, mid_g, u_b, gates)
+            pos = sigmoid_target(obj_j, obj_j[:, :1], obj_j.max(axis=1, keepdims=True))
+            tp = self._joint_target_pairs(g, J, pos, np.flatnonzero(indices)) if tgt_on else None
+            cost_to = lambda t: self._target_cost(kon_i, obj_j, t, code_b, mid_g, gates)
+            pairs = None if tp is None else (cost_to(tp[0]), cost_to(tp[1])) + tp[2:4]
+            dist, dist_soft, b_e, b_s = basin_costs(P, to_keep_for_update[indices, None], kappa_i[:, None], kl, wg,
+                                                    pairs)
+            anc = None if self._chrom_anc is None else self._chrom_anc[indices][:, J['regions']]
+            if freeze_u or freeze_c:  # one coordinate of the joint states held at the current state of each cell
+                cur = np.asarray(J['basin_u' if freeze_u else 'basin_c'], dtype=int)[indices]
+                nu2 = nu.reshape(L, M) + 1e-12
+                if freeze_u:  # masses of the chromatin states given u, on the cells of each state of u
+                    nu = ((np.bincount(cur, minlength=L) / n_i)[:, None] * nu2 / nu2.sum(axis=1, keepdims=True)).ravel()
+                    allowed = np.arange(L)[None, :, None] == cur[:, None, None]
+                else:  # masses of the states of u given the chromatin, on the cells of each chromatin state
+                    nu = (nu2 / nu2.sum(axis=0, keepdims=True) * (np.bincount(cur, minlength=M) / n_i)[None, :]).ravel()
+                    allowed = np.arange(M)[None, None, :] == cur[:, None, None]
+                held = np.where(np.broadcast_to(allowed, (n_i, L, M)).reshape(n_i, L * M), 0.0, 1e4)
+            else:
+                held = None
+            if hold is not None:  # shared regions held: masses of the allowed states, their mean posterior
+                ok_s = np.broadcast_to(hold[:, None, :], (n_i, L, M)).reshape(n_i, L * M)
+                Pc = post.reshape(n_i, L * M) * ok_s
+                Pc = Pc / np.maximum(Pc.sum(axis=1, keepdims=True), 1e-300)
+                nu = Pc.mean(axis=0) + 1e-12
+                nu = nu / nu.sum()
+                h_cost = np.where(ok_s, 0.0, 1e4)
+                held = h_cost if held is None else held + h_cost
+            if anc is not None and np.isfinite(anc).any():  # chromatin of the ancestors: -log of its transition prior
+                prior = np.ones((n_i, M))
+                for k_r in range(anc.shape[1]):
+                    a_r = anc[:, k_r:k_r + 1]
+                    lvl = J['combos'][:, k_r][None, :]
+                    prior *= np.where(np.isfinite(a_r), np.where(lvl == 1, a_r, 1.0 - a_r), 1.0)
+                c_anc = np.tile(-np.log(np.maximum(prior, 1e-12)), (1, L)) * to_keep_for_update[indices, None] * \
+                    float(getattr(self, '_chrom_ramp', 1.0))
+                dist = np.clip(dist + (1 - weight_prob) * c_anc, 0, 100)
+                if dist_soft is not None:
+                    dist_soft = np.clip(dist_soft + c_anc, 0, 100)
+            if held is not None:
+                dist = dist + held
+                dist_soft = None if dist_soft is None else dist_soft + held
+            idx, probs = assign_basins(np.ones(n_i) / n_i, nu, dist, dist_soft, groups=groups)
+            rows, vb = np.arange(n_i), vflat[idx]
+            to_view = np.eye(l_s)[vflat]  # (L M, l_s)
+            modes_i = obj_i[rows, vb]
+            p_view = None if probs is None else probs @ to_view
+            soft_i = modes_i if probs is None else (p_view * obj_i).sum(axis=1)
+            gate_h = J['gate'][idx % M]
+            gate_s = gate_h if probs is None else probs @ gflat
+            # Gates of the levels of the RNA grid under the posteriors of the targets (soft targets of sigma)
+            w_lv = probs if probs is not None else post.reshape(n_i, -1) / \
+                np.maximum(post.reshape(n_i, -1).sum(axis=1, keepdims=True), EPS)
+            gate_lv = self._joint_level_gates(J, w_lv)
+            tgt = None
+            if tgt_on:  # kon of the target of each joint state; per level of the RNA grid, its mean over the states
+                def target_levels(b):
+                    tau = pos if tp is None else np.where(tp[3], b * tp[1] + (1 - b) * tp[0], tp[0])
+                    return obj_j[:, :1] + tau * (obj_j.max(axis=1, keepdims=True) - obj_j[:, :1])
+                lev_e = target_levels(b_e)
+                lev_t = lev_e if b_s is None else target_levels(b_s)
+                t_h = lev_e[rows, idx]
+                t_s = t_h if probs is None else (probs * lev_t).sum(axis=1)
+                wts = probs if probs is not None else post.reshape(n_i, -1) / \
+                    np.maximum(post.reshape(n_i, -1).sum(axis=1, keepdims=True), EPS)
+                den = wts @ to_view
+                lev_v = np.where(den > EPS, ((wts * lev_t) @ to_view) / np.maximum(den, EPS), obj_i)
+                tgt = (t_h, t_s, lev_v)
+            return vb, modes_i, soft_i, p_view, gate_h, gate_s, tgt, idx, gate_lv
+
+        def run_main_loop_for_gene(g, temporal=self.temporal_basins, hold=None):
+            J = joint.get(g)
             l_max = int(lev_cells[:, g].max())
             obj = np.zeros((n_cells, l_max), dtype=float)
             obj[:, :] = ks_cells[:, g, :l_max] if ks_cells is not None else ks[g, :l_max][None, :]
@@ -3894,6 +4702,13 @@ class NetworkModel:
             tmp_post = np.zeros((n_cells, l_max))  # updated posteriors (one_hot_probas = False)
             tmp_post[~act, 0] = 1.0
             kappa = np.ones(n_cells)
+            # Destination targets: kon of the basin, under the posteriors, and of each level (the levels by default)
+            tmp_tgt, tmp_tgt_soft, tmp_levt = (None, None, None) if not tgt_on else \
+                (np.full(n_cells, np.nan), np.full(n_cells, np.nan), obj.copy())
+            # multiome: gates (hard, soft) and states (chromatin, u) of the joint basins
+            tmp_gate = None if J is None else (self.cell_gates[:, g].copy(), self.cell_gates_soft[:, g].copy(),
+                                               np.array(J['basin_c'], dtype=int), np.array(J['basin_u'], dtype=int),
+                                               self._level_gates[g].copy())
             for s, in_s in enumerate(groups_s):
                 in_s = in_s & act
                 if not in_s.any():
@@ -3915,25 +4730,55 @@ class NetworkModel:
                     o = obj[sel, :l_s]
                     lo, hi = o[:, 0], o.max(axis=1)
                     sig = sigmoid_target(kon_vector_formodes[sel, g], lo, hi)
+                    # Multiome: targets of sigma (RNA position / gate) and deviations weighted by the gates (prior
+                    # exp(-kappa g C(sigma, u)), local variance 1 / (kappa g C'')), on the open cells
+                    gc = gates_b[sel, g] if (J is not None and gates_b is not None) else None
+
+                    def lev_gates(src):
+                        out_g = np.ones((int(sel.sum()), l_s))
+                        A = src[g][sel]
+                        out_g[:, :min(l_s, A.shape[1])] = A[:, :l_s]
+                        return out_g
                     if self.posteriors_soft is None:
-                        dev2 = (sigmoid_target(self.modes[sel, g], lo, hi) - sig) ** 2
+                        t_h = sigmoid_target(self._hard_targets()[sel, g], lo, hi)
+                        dev2 = (t_h - sig) ** 2 if gc is None else gc * (gated_targets(t_h, gc) - sig) ** 2
                     else:
                         q = self.posteriors_soft[sel, g, :l_s]
-                        tau_l = sigmoid_target(o, lo[:, None], hi[:, None])
-                        dev2 = (q * (tau_l - sig[:, None]) ** 2).sum(axis=1) / np.maximum(q.sum(axis=1), EPS)
+                        o_t = o if self.level_targets is None else self.level_targets[sel, g, :l_s]
+                        tau_l = sigmoid_target(o_t, lo[:, None], hi[:, None])
+                        q_n = np.maximum(q.sum(axis=1), EPS)
+                        if gc is not None:
+                            gl_ = lev_gates(self._level_gates)
+                            tau_l, q = gated_targets(tau_l, gl_), q * gl_
+                        dev2 = (q * (tau_l - sig[:, None]) ** 2).sum(axis=1) / q_n
+                    ok = np.ones(len(sig), bool) if gc is None else gc > GATE_MIN
                     if kappa_ml:  # maximum likelihood of the counts under the prior at the current sigma
                         tau_l = sigmoid_target(o, lo[:, None], hi[:, None])
-                        C = cost_any(np.repeat(sig[:, None], l_s, axis=1), tau_l, code_b, np.full(tau_l.shape, mid_g))
+                        C = cost_any(np.repeat(sig[:, None], l_s, axis=1), tau_l, code_b, np.full(tau_l.shape, mid_g),
+                                     gate=None if gc is None else lev_gates(self._level_gates_mix))
                         kappa[in_s] = self._kappa_ml(self._lev_cells[0][sel, g, :l_s], C)
-                    else:
-                        num = np.mean(1.0 / cost_curvature(sig, code_b, np.full(len(sig), mid_g)))
-                        kappa[in_s] = float(np.clip(num / max(np.mean(dev2), EPS), 1.0,
+                    elif ok.any():
+                        num = np.mean(1.0 / cost_curvature(sig[ok], code_b, np.full(int(ok.sum()), mid_g)))
+                        kappa[in_s] = float(np.clip(num / max(np.mean(dev2[ok]), EPS), 1.0,
                                                     self.grid_network_precision_max))
                 # One EMD per (sample, time) with temporal_basins, else per sample, on the levels and masses of the sample
                 for t_i in (times if temporal else [None]):
                     indices = in_s & (vect_t == t_i) if temporal else in_s
                     n_i = int(indices.sum())
                     if not n_i:
+                        continue
+                    if J is not None:  # multiome: EMD on the joint states (u, c) of the gene
+                        jr = joint_assign(g, J, indices, t_i if temporal else None, obj[indices, :l_s],
+                                          kappa[indices], mid_g, hold=None if hold is None else hold[indices])
+                        tmp_basins[indices], tmp_modes[indices], tmp_soft[indices] = jr[0], jr[1], jr[2]
+                        if jr[3] is not None:
+                            tmp_post[indices, :l_s] = jr[3]
+                        tmp_gate[0][indices], tmp_gate[1][indices] = jr[4], jr[5]
+                        M_c = len(J['gate'])
+                        tmp_gate[2][indices], tmp_gate[3][indices] = jr[7] % M_c, jr[7] // M_c
+                        tmp_gate[4][indices] = jr[8]
+                        if tgt_on:
+                            tmp_tgt[indices], tmp_tgt_soft[indices], tmp_levt[indices, :l_s] = jr[6]
                         continue
                     proba_i = self.proba_init[indices, g, :l_s].copy()
                     pi_t = self._pi_at(g, t_i, s) if temporal else np.sum(
@@ -3945,28 +4790,75 @@ class NetworkModel:
                     obj_i = obj[indices, :l_s]
                     mu = np.ones(n_i) / n_i
                     kl, wg = self._mode_network_cost(kon_vector_formodes[indices, g], obj_i, code_b, mid_g, u_b)
-                    dist, dist_soft = basin_costs(proba_i, to_keep_for_update[indices, None], kappa[indices, None],
-                                                  kl, wg)
+                    tp = self._level_target_pairs(g, obj_i, grp, np.flatnonzero(indices)) if tgt_on else None
+                    cost_to = lambda t: self._target_cost(kon_vector_formodes[indices, g], obj_i, t, code_b, mid_g)
+                    pairs = None if tp is None else (cost_to(tp[0]), cost_to(tp[1])) + tp[2:4]
+                    dist, dist_soft, b_e, b_s = basin_costs(proba_i, to_keep_for_update[indices, None],
+                                                            kappa[indices, None], kl, wg, pairs)
                     idx, probs = assign_basins(mu, nu, dist, dist_soft, groups=grp)
                     tmp_basins[indices] = idx
                     tmp_modes[indices] = obj_i[np.arange(n_i), idx]
                     tmp_soft[indices] = tmp_modes[indices] if probs is None else (probs * obj_i).sum(axis=1)
                     if probs is not None:
                         tmp_post[indices, :l_s] = probs
-            return tmp_basins, tmp_modes, tmp_soft, tmp_post, kappa
-        results = Parallel(n_jobs=-1)(
-            delayed(seeded_call)(task_seed(self.seed, 8, n_iter, g), run_main_loop_for_gene, g)
-            for g in range(ns, G_tot))
+                    if tgt_on:  # kon of the target of each level, of the basin and under the posteriors
+                        def target_levels(b):
+                            if tp is None:
+                                return obj_i.copy()
+                            tau = np.where(tp[3], b * tp[1] + (1 - b) * tp[0], tp[0])
+                            return obj_i[:, :1] + tau * (obj_i.max(axis=1, keepdims=True) - obj_i[:, :1])
+                        lev_e = target_levels(b_e)
+                        lev_t = lev_e if b_s is None else target_levels(b_s)
+                        tmp_tgt[indices] = lev_e[np.arange(n_i), idx]
+                        tmp_tgt_soft[indices] = tmp_tgt[indices] if probs is None else (probs * lev_t).sum(axis=1)
+                        tmp_levt[indices, :l_s] = lev_t
+            if tgt_on:  # cells without update: their basin and expected mode
+                tmp_tgt = np.where(np.isnan(tmp_tgt), tmp_modes, tmp_tgt)
+                tmp_tgt_soft = np.where(np.isnan(tmp_tgt_soft), tmp_soft, tmp_tgt_soft)
+            return tmp_basins, tmp_modes, tmp_soft, tmp_post, kappa, (tmp_tgt, tmp_tgt_soft, tmp_levt), tmp_gate
+        # Genes updated: with the GRN frozen, only the chromatin states of the genes with regions
+        upd = [g for g in range(ns, G_tot) if not (freeze_u and (joint.get(g) is None or freeze_c))]
+        # Threads (deterministic assignments, read-only on the model): processes would serialise the whole model for
+        # every gene; BLAS on one thread per call meanwhile
+        # Shared regions (multiome): updated with their first gene, the other genes held at its new states
+        follow = self._shared_followers()
+        first = [g for g in upd if g not in follow]
+        with threadpool_limits(limits=1, user_api='blas'):
+            res = dict(zip(first, Parallel(n_jobs=-1, prefer='threads')(delayed(run_main_loop_for_gene)(g)
+                                                                          for g in first)))
+            for g in sorted(g for g in upd if g in follow):
+                hold = np.ones((n_cells, len(joint[g]['gate'])), bool)
+                for j, owner, j_o in follow[g]:
+                    bc = res[owner][6][2] if owner in res else np.asarray(joint[owner]['basin_c'], dtype=int)
+                    st = np.asarray(joint[owner]['combos'], dtype=int)[bc, j_o]
+                    hold &= np.asarray(joint[g]['combos'], dtype=int)[None, :, j] == st[:, None]
+                res[g] = run_main_loop_for_gene(g, hold=hold)
+        results = [res[g] for g in upd]
 
         # Forcing modes: the EMD basins (right masses and ranks, deterministic); network targets (one_hot_probas =
         # False): the expected modes under the posteriors updated by the network
         kappa_net = getattr(self, '_net_kappa', None)
-        for idx, g in enumerate(range(ns, G_tot)):
-            tmp_basins, tmp_modes, tmp_soft, tmp_post, kappa_g = results[idx]
+        if tgt_on and self.modes_target is None:  # targets of the levels: allocated at the first update
+            self.modes_target = self.modes.copy()
+            self.modes_soft_target = None if self.modes_soft is None else self.modes_soft.copy()
+            L_t = self.posteriors_soft.shape[2] if self.posteriors_soft is not None else ks.shape[-1]
+            self.level_targets = np.zeros((n_cells, G_tot, L_t))
+        for idx, g in enumerate(upd):
+            tmp_basins, tmp_modes, tmp_soft, tmp_post, kappa_g, tgt, gates_g = results[idx]
+            if gates_g is not None:  # multiome: gates of the joint basins and expected under the updated posteriors
+                self.cell_gates[:, g], self.cell_gates_soft[:, g] = gates_g[0], gates_g[1]
+                self.joint_states[g]['basin_c'], self.joint_states[g]['basin_u'] = gates_g[2], gates_g[3]
+                self._level_gates[g] = gates_g[4]
             if kappa_net is not None and kappa_net.shape[0] == n_cells:
                 kappa_net[:, g] = kappa_g  # precision of the network prior (score 'marginal')
             self.basins[:, g] = tmp_basins
             self.modes[:, g] = tmp_modes
+            if tgt_on:
+                self.modes_target[:, g] = tgt[0]
+                if self.modes_soft_target is not None:
+                    self.modes_soft_target[:, g] = tgt[1]
+                self.level_targets[:, g, :] = 0.0
+                self.level_targets[:, g, :tgt[2].shape[1]] = tgt[2]
             if self.modes_soft is None:
                 continue
             self.modes_soft[:, g] = tmp_soft
@@ -4066,43 +4958,6 @@ class NetworkModel:
                 log_w[ib] -= logsumexp(log_w[ib]) - np.log(len(ib))
         return log_w
 
-    def _rescale_trajectory_proteins(self, y_prot, times, valid, samples_id, verb=True):
-        """
-        Proteins of fit_network (reconstructed with the mRNA) in the units of the protein-only model, one factor per
-        gene (_protein_scale, exact first moment, as for observed proteins): means weighted towards the distribution
-        without branching by exp(-int R_states) along each trajectory (the trajectories are the lineages: no ancestor
-        kernel), dilution at the birth rates of the states, kbar the forcing modes. The proteins keep their
-        distribution (not the deterministic unitary ones). Returns (y_prot with the genes rescaled, factor (G,): level
-        of the high mode in their units, the proteins being divided by factor / scale_proteins; 1 for the stimuli).
-        """
-        ns = self.n_stimuli
-        T, N = len(times), int(np.sum(self.times_data == times[0]))
-        log_w = np.zeros(T * N)
-        R = getattr(self, 'R_states', None)
-        if R is not None:  # cumulative net growth of each trajectory up to each time
-            Rm = np.nan_to_num(np.asarray(R, dtype=float)).reshape(T, N)
-            cum = np.zeros(N)
-            for t in range(1, T):
-                cum = cum - Rm[t - 1] * (times[t] - times[t - 1])
-                log_w[t * N:(t + 1) * N] = cum
-        b = self._state_birth()
-        b = np.zeros(T * N) if b is None else np.asarray(b, dtype=float)
-        rows = np.asarray(valid, dtype=bool)
-        P = np.asarray(y_prot, dtype=float)
-        lam, r2 = self._protein_scale(P[rows, ns:], np.asarray(self.kon_beta, dtype=float)[rows, ns:], b[rows],
-                                      np.exp(log_w[rows] - log_w[rows].max()), self.times_data[rows],
-                                      self.samples_data[rows], times, samples_id)
-        out = P.copy()
-        out[:, ns:] = self.scale_proteins * P[:, ns:] / lam
-        if verb:
-            print(f"[refine_network_degradations] proteins of fit_network rescaled to the protein-only model: factor "
-                  f"(high mode in their units / scale_proteins) median {np.median(lam / self.scale_proteins):.3g}, range "
-                  f"[{lam.min() / self.scale_proteins:.3g}, {lam.max() / self.scale_proteins:.3g}]; R² of the means: "
-                  f"median {np.median(r2):.3f}")
-        fac = np.ones(P.shape[1])
-        fac[ns:] = lam / self.scale_proteins
-        return out, fac
-
     def _scale_observed_proteins(self, P_raw, vect_t, vect_samples_id, times, samples_id, ks, verb=True):
         """
         Observed proteins P_raw (N, G) in the units of the model (deterministic high mode at scale_proteins: a pure
@@ -4186,7 +5041,7 @@ class NetworkModel:
             # on all of them (variances of the mixed model); prune: EBIC path in place of the refinement
             def fit_on_spec(spec, b0, i0, prune=False):
                 def fit_on(sels):
-                    bic = self._bic_settings(sels, y_real, times=vect_t, fit=True) if prune else None
+                    bic = self._bic_settings(sels, y_real, fit=True) if prune else None
                     fits = inference_network_multi(
                         sels, y_samples, self._network_targets(y_kon, y_real), P, None,
                         ks, n_stimuli=ns, samples_id=samples_id,
@@ -4199,6 +5054,7 @@ class NetworkModel:
                         gene_mask=self.gene_mask, sigma_spec_grn=spec,
                         dist_targets=self._distribution_targets(y_kon, y_real, y_samples, vect_t, ks, valid_cells),
                         mixed=self._mixed_prior(), bic_prune=bic,
+                        debias=None if prune else self._debias_settings(),
                         **self._penalty_kw(ks, y_real, self._network_targets(y_kon, y_real), y_samples))
                     return fits if bic is None else self._bic_collect(fits, bic, verb=verb)
                 return fit_on
@@ -4220,6 +5076,7 @@ class NetworkModel:
         # model learning at once), the first fit on the EMD basins of the mixture, the basins then updated with the
         # network at full weight
         n_iter, errors, count_end = min_n_loops, [1e12], 0
+        self._gw_start = 1  # gene weights of the basins at their end from the start (n_iter > min_n_loops there)
         while True:
             self._target_mix = float(ramp_targets and n_iter == min_n_loops)
             cycle_done = not model_learning or self._ml_windows_done(n_iter, ml_freeze, last_ml)
@@ -4229,8 +5086,7 @@ class NetworkModel:
             # --- M-step, with the error of the network before / after the fit ---
             # Stopping errors with the network cost and gene weights of the OT at the end of their schedule (no OT here,
             # the network good from the start)
-            self._err_u = 2.0
-            self._lik_on = n_iter > min_n_loops  # likelihood network cost after the ramp
+            self._err_u = 1.0
             self._max_bound_now = self._refine_max_bound(n_iter)  # bound of the refinement corrections
             self._weights_cells = (np.asarray(vect_samples_id), np.asarray(samples_id))
             err_kw = dict(samples_id=sample_idx, samples_data=y_samples, real=y_real,
@@ -4257,8 +5113,8 @@ class NetworkModel:
             if count_end >= 1 and (errors[-2] - errors[-1]) < 1e-3:
                 count_end += 1
             # Unblock the counter once the errors compare the same targets (expected modes after the first iteration
-            # with ramp_targets) and the same cost (likelihood after the first iteration with 'network+ot')
-            n_ramp = min_n_loops + int(ramp_targets or self._fit_likelihood() == 'network+ot')
+            # with ramp_targets)
+            n_ramp = min_n_loops + int(ramp_targets)
             if (count_end < 1) and (n_iter > n_ramp) and (errors[-1] - errors[-2]) > 0:
                 count_end += 1
             n_iter += 1
@@ -4275,7 +5131,7 @@ class NetworkModel:
             basal, inter, inter_tmp = self._bic_prune_network(
                 np.arange(N), y_samples, self._network_targets(y_kon, y_real), P, ks, basal, inter, inter_tmp,
                 samples_id, y_real, basal_ref, inter_ref, hard_forcing_ref, ref_constraint_pct,
-                dist_targets=self._distribution_targets(y_kon, y_real, y_samples, vect_t, ks, valid_cells), times=vect_t,
+                dist_targets=self._distribution_targets(y_kon, y_real, y_samples, vect_t, ks, valid_cells),
                 verb=verb)
         # Importance of the regulations of the final network (scores of the benchmarks and the reports)
         self.importance = self._network_importance(np.arange(N), y_samples, self._network_targets(y_kon, y_real), P,
@@ -4342,6 +5198,7 @@ class NetworkModel:
         self.samples_data = rows_s
         self.times_data = vect_t_sim
         self.alpha = np.zeros((max(T - 1, 1), N_tot, G_tot - ns))
+        self.alpha_c = self._init_alpha_c(self.alpha)
         self.traj_real_idx = real
         self.traj_cell_types = None if cell_types is None else np.where(real >= 0, cell_types[np.maximum(real, 0)], '')
         self.traj_valid = valid
@@ -4431,10 +5288,12 @@ class NetworkModel:
             self.alpha = np.random.uniform(.1, .9, size=(len(times) - 1, N_tot, G_tot - ns))
             if np.linalg.norm(self.ref_network[:ns, :]):
                 self.alpha[0] = .01
+        # Switch fractions of the regions (multiome): the mean alpha of their genes at the start
+        if initialize_alpha or getattr(self, 'alpha_c', None) is None:
+            self.alpha_c = self._init_alpha_c(self.alpha)
 
         # --- Time vector for full and reduced datasets ---
         vect_t_sim = np.repeat(times, N_tot)
-        traj_sim = np.tile(np.arange(N_tot), len(times))  # trajectory of each state (T x N_tot layout)
         # Timepoints of each sample: states at the other timepoints are virtual (excluded from the fits),
         # and every interval of the trajectories joins consecutive observed timepoints of its sample
         observed = observed_times(vect_t, vect_samples_id, times, samples_id)
@@ -4449,12 +5308,10 @@ class NetworkModel:
         if compute_theta:
             _, prev_cols = active_regulators(self.ref_network, inter_ref, hard_forcing_ref)
             y_prot_prev = PathProt.zeros(len(times) * N_tot, self.flow_matching_nodes, G_tot)
-        # Nodes of the mRNA memory of each target along the interval ending at each state (targets_accounting_late_mrna)
-        y_prot_mem = PathProt.zeros(len(times) * N_tot, self._mem_node_count(G_tot), G_tot) \
-            if self.targets_accounting_late_mrna and len(times) > 1 else None
         y_kon = np.zeros_like(y_prot)
         y_rna = np.zeros_like(y_prot)
         y_alpha = self.alpha.copy()
+        y_alpha_c = None if self.alpha_c is None else self.alpha_c.copy()
         y_samples = np.zeros(len(vect_t_sim), dtype=int)
         R_opt_traj = np.zeros(len(vect_t_sim))
 
@@ -4468,18 +5325,18 @@ class NetworkModel:
         # Trajectory states carry sample indices (y_samples), not dataset_id labels
         sample_idx = np.arange(len(samples_id))
 
-        def refresh_prev_prot(path=None, memory=False, n_mem=None):
-            # Flow-matching nodes along each interval (consecutive observed times of each sample), or (memory) the
-            # nodes of the mRNA memory of each target (_memory_nodes)
-            path = y_prot_prev if path is None else path
+        def bridge_args():
+            # Arguments of the protein flow of each interval (consecutive observed times of each sample), per interval:
+            # (rows of its end states, keywords of _fill_path_prot)
+            tgt = fit_targets()  # targets of the network fit at the nodes (one_hot_probas = False: soft)
+            gates = self._gates_now()  # multiome: gates of the start and end cells of each interval
             s1r = s1_rows(s1, y_samples)
             d0_br, d1p_br = self._bridge_rates(samples=y_samples)  # per row with rates per sample
             if d0_br is not None:  # bridges: kon levels of the modes, mRNA in the same units
                 modes = y_kon[:, ns:] * self.scale_proteins
                 x_rna = y_rna[:, ns:] * s1r * self.scale_proteins
-            else:
-                modes = self.adaptive_shrinkage(y_rna[:, ns:] * s1r, y_kon[:, ns:],
-                                                levels=self._levels_rows(ks, y_samples)) / s1r
+            else:  # modes only, in mRNA units
+                modes = y_kon[:, ns:] * self.scale_proteins / s1r
                 x_rna = y_rna[:, ns:] * self.scale_proteins
             for a, b, slots in pairs:
                 idx_prev, idx_next = N_tot * a + slots, N_tot * b + slots
@@ -4493,24 +5350,34 @@ class NetworkModel:
                     # mRNA of the bridges: rate of the source before alpha_b, of the target after (mrna_dilution)
                     d0_p = self._mrna_dil_rate(_rows(d0_br, idx_next), b_p)
                     d0_n = self._mrna_dil_rate(_rows(d0_br, idx_next), b_n)
-                frac, w_mem = self._memory_nodes(self._mrna_d0(y_samples[idx_next], b_n), times[b] - times[a],
-                                                 n_nodes=n_mem) if memory else (None, None)
-                # Flow matching: kon in force at the nodes switches at the commitment of the network, before the
-                # switch of an mRNA-level forcing (alpha) by the delay of its equivalent step
-                d0_sw = self._switch_d0(y_samples[idx_next], b_n) if path is y_prot_prev else None
-                kon_sw = None if d0_sw is None else \
-                    kon_switch_fraction(y_alpha[a][slots], d0_sw, times[b] - times[a])
-                self._fill_path_prot(
-                    path, idx_next, y_alpha[a][slots], times[b] - times[a],
-                    rate_p, y_prot[idx_prev, ns:],
-                    x_rna[idx_prev] * gx_p, x_rna[idx_next] * gx_n,
-                    modes[idx_prev] * c_p, modes[idx_next] * c_n, _rows(s1r, idx_prev),
+                chrom = None
+                if y_alpha_c is not None and self._chrom_interp_active():  # multiome: segments of the regions
+                    s1_ab, br = _rows(s1r, idx_prev), d0_br is not None
+                    chrom = self._chrom_rows(
+                        y_real[idx_prev], y_real[idx_next], y_alpha_c[a][slots],
+                        self._chrom_klow(ks, y_samples[idx_prev], len(slots), s1_ab, br), modes[idx_prev],
+                        modes[idx_next], c_p, c_n, rate_p, None if b_p is None else rate_n, s1_ab, br,
+                        d1b=None if b_p is None else rate_p - b_p[:, None], d1p=_rows(d1p_br, idx_next),
+                        d00=d0_p, d01=d0_n, x0=x_rna[idx_prev] * gx_p, x1=x_rna[idx_next] * gx_n,
+                        P1=y_prot[idx_next, ns:])
+                yield idx_next, dict(
+                    chrom=chrom,
+                    alpha=y_alpha[a][slots], delta_t=times[b] - times[a],
+                    d1=rate_p, P0=y_prot[idx_prev, ns:],
+                    M0=x_rna[idx_prev] * gx_p, M1=x_rna[idx_next] * gx_n,
+                    mode_init=modes[idx_prev] * c_p, mode_end=modes[idx_next] * c_n, s=_rows(s1r, idx_prev),
                     d1_end=None if b_p is None else rate_n,
                     alpha_b=None if b_p is None else birth_alpha(y_alpha[a][slots], y_kon[idx_prev, ns:],
                                                                  y_kon[idx_next, ns:], self.alpha_threshold),
                     d0=d0_p, d0_end=d0_n, d1_prod=_rows(d1p_br, idx_next), P1=y_prot[idx_next, ns:],
-                    stim_end=y_prot[idx_next, :ns], kon_start=y_kon[idx_prev], kon_stop=y_kon[idx_next],
-                    fractions=frac, weights=w_mem, kon_switch=kon_sw)
+                    stim_end=y_prot[idx_next, :ns], kon_start=tgt[idx_prev], kon_stop=tgt[idx_next],
+                    gate_start=None if gates is None else self._gates_of(y_real[idx_prev])[:, ns:],
+                    gate_stop=None if gates is None else self._gates_of(y_real[idx_next])[:, ns:])
+
+        def refresh_prev_prot():
+            # Flow-matching nodes of each target along each interval
+            for idx_next, kw in bridge_args():
+                self._fill_path_prot(y_prot_prev, idx_next, **kw)
 
         # Real cell behind each trajectory state, and its cell type (None if unavailable)
         y_real = np.full(len(vect_t_sim), -1, dtype=int)
@@ -4530,7 +5397,7 @@ class NetworkModel:
             # the states (variances of the mixed model); prune: EBIC path in place of the refinement
             def fit_on_spec(spec, b0, i0, prune=False):
                 def fit_on(sels):
-                    bic = self._bic_settings(sels, y_real, times=vect_t_sim, traj=traj_sim, fit=True) if prune else None
+                    bic = self._bic_settings(sels, y_real, fit=True) if prune else None
                     fits = inference_network_multi(
                         sels, y_samples, fit_targets(), y_prot, y_prot_prev,
                         ks, n_stimuli=ns, samples_id=samples_id,
@@ -4541,9 +5408,10 @@ class NetworkModel:
                         hard_forcing_ref=hard_forcing_ref, ref_constraint_pct=ref_constraint_pct,
                         seuil_min_network_intensity=self.seuil_min_network_intensity,
                         sample_conditions=self.sample_conditions, condition_pen=self.network_condition_pen,
-                        gene_mask=self.gene_mask, sigma_spec_grn=spec, y_prot_mem=y_prot_mem,
+                        gene_mask=self.gene_mask, sigma_spec_grn=spec,
                         dist_targets=self._distribution_targets(y_kon, y_real, y_samples, vect_t_sim, ks, valid),
                         mixed=self._mixed_prior(), bic_prune=bic,
+                        debias=None if prune else self._debias_settings(),
                         **self._penalty_kw(ks, y_real, fit_targets(), y_samples))
                     return fits if bic is None else self._bic_collect(fits, bic, verb=verb)
                 return fit_on
@@ -4559,7 +5427,7 @@ class NetworkModel:
             # Model learning: every candidate family on the same sub-samples, scored against the mixture alone
             sels = self._network_subsamples(vect_t_sim, y_samples, traj_cell_types(), n_params, valid=valid)
             return self._select_sigma_families(fit_on_spec, sels, basal_start, inter_start, y_prot, y_samples, y_real,
-                                               ks, sample_idx, n_iter, verb=verb, mem=y_prot_mem)
+                                               ks, sample_idx, n_iter, verb=verb)
 
         # Stratum of each real cell, for balanced OT batches; real cells at t0 per sample
         strata = self._traj_strata(data_rna, vect_t, vect_samples_id, times, samples_id)
@@ -4576,20 +5444,101 @@ class NetworkModel:
             G_tot, vect_t, vect_samples_id, samples_id, times, ks, min_n_loops, compute_theta, context, verb=verb)
         last_ml = None  # iteration of the last family selection
         pruned_in_loop = False  # EBIC pruning done in the loop: no end pass
+        # Ramp of the gene weights (OT, EMD basins, errors) from min_n_loops, or the last family selection of the GRN;
+        # from the first iteration with it_shift (OT counter already past the ramp) or the test set (context)
+        gw_base = max(min_n_loops, ml_freeze - 1) if model_learning else min_n_loops
+        self._gw_start = gw_base if it_shift == 0 and context is None else 1
+        if verb and self._gw_start > 1 and self._gw_start + min_n_loops > self.max_iter:
+            print(f"[fit_network] Warning: the ramp of the gene weights ends at iteration {self._gw_start + min_n_loops},"
+                  f" after max_iter = {self.max_iter}: it is cut by max_iter")
+        # Multiome: chromatin network of the transport (persistence of the accessibility before any fit), refitted on
+        # the trajectories before each E-step, and open probabilities of the real cells from their ancestors (E-step)
+        if self.ot_cost_scaling not in SCALINGS:
+            raise ValueError(f"ot_cost_scaling must be one of {sorted(SCALINGS)}, not {self.ot_cost_scaling!r}")
+        if not 0.0 < float(self.ot_cost_clip) <= 1.0:
+            raise ValueError(f"ot_cost_clip must be in (0, 1], not {self.ot_cost_clip!r}")
+        if self.chrom_network_mode not in ('full', 'delayed', 'gates'):
+            raise ValueError(f"chrom_network_mode must be 'full', 'delayed' or 'gates', not {self.chrom_network_mode!r}")
+        if self.chrom_error_mode not in ('separate', 'joint'):
+            raise ValueError(f"chrom_error_mode must be 'separate' or 'joint', not {self.chrom_error_mode!r}")
+        chrom_on = compute_theta and context is None and bool(self.joint_states) and \
+            self.chrom_regions is not None and len(times) > 1 and self.chrom_network_mode != 'gates'
+        # First iteration with the chromatin network: 'full' from the first one; 'delayed' after min_n_loops and the end
+        # of the family selection of the GRN (model_learning_grn), the gated network term only until then
+        chrom_start = 1
+        if self.chrom_network_mode == 'delayed':
+            chrom_start = max(min_n_loops + 1, ml_freeze if model_learning else 0)
+        self._chrom_anc, self._chrom_ramp, n_kbar_fits = None, 0.0, 0
+        if chrom_on:  # smoothed ratios of the scales of the chromatin term (per interval), joint error scale
+            self._chrom_ratio_ema, self._joint_factor_ref = {}, None
+            self._chrom_kbar_prior = None  # speeds of the in-loop free-running fit: centres of the speed priors
+            self._chrom_kbar_clock = None  # speeds of the mRNA clock: start values and centres of the speed priors
+        if chrom_on:
+            self.chrom_net = None
+            self._chrom_fams = None  # families of the opening function of the regions (None: linear inputs)
+        # Model learning of the chromatin opening function (model_learning_chrom): the candidates of the GRN linear in
+        # theta, the start family of the GRN for every region, selected per region in a window of the length of the GRN
+        # one, starting min_n_loops iterations after the introduction of the chromatin network
+        chrom_ml = chrom_on and bool(self.model_learning_chrom)
+        cands_c, c_ml_start, c_ml_freeze, c_pending, c_cur = [], 0, 0, {}, None
+        if chrom_ml:
+            R_c = len(self.chrom_regions['modules'])
+            cands_c = [c for c in self._model_learning_candidates() if c[0] != PHI_HERBACH]
+            if not cands_c:
+                raise ValueError("model_learning_chrom: no candidate family linear in theta (approximate forms only)")
+            herb = [c for c in cands_c if is_herbach(c[0])]
+            ident = [c for c in cands_c if c[0] == PHI_IDENTITY]
+            start_c = ident[0] if ident else min(herb, key=lambda c: (abs(c[2] - START_M), c[2])) if herb else cands_c[0]
+            c_cur = np.full(R_c, cands_c.index(start_c))
+            self._chrom_fams = np.tile(np.array(start_c, dtype=float), (R_c, 1))
+            spec_g = self.sigma_spec_grn
+            if spec_g is not None:  # regulators: kappa, Pbar and thresholds of the GRN
+                self._chrom_regs = (spec_g[:, SPEC_KAPPA], spec_g[:, SPEC_PBAR], spec_g[:, SPEC_THRESH])
+            else:
+                self._chrom_regs = (np.full(G_tot, self.model_learning_kappa * self.scale_proteins),
+                                    np.full(G_tot, float(self.scale_proteins)), self._herbach_thresholds(G_tot))
+            g_start = min_n_loops if self.model_learning_start is None else int(self.model_learning_start)
+            g_len = 3 if self.model_learning_freeze is None else int(self.model_learning_freeze) - g_start
+            c_ml_start = chrom_start + min_n_loops
+            c_ml_freeze = c_ml_start + max(g_len, 1)
+        # EBIC pruning of the regions: after their family selection, else once their terms are ramped in
+        c_prune_start = c_ml_freeze if chrom_ml else chrom_start + min_n_loops
+        # Stopping with the chromatin ('separate'): its own errors and counter, each network frozen at count_max
+        separate = chrom_on and self.chrom_error_mode == 'separate'
+        joint_err = chrom_on and self.chrom_error_mode == 'joint'
+        errors_chrom, count_chrom = [], 0
+        grn_frozen = chrom_frozen = False
 
         # === Main loop ===
         while True:
+            _tm = {}  # durations of the steps of this iteration (log)
 
             weight_fm = self.weight_flow_matching * min(1, (n_iter-1)/min_n_loops) # Flow matching from second iteration and small at early ones
+            chrom_act = chrom_on and n_iter >= chrom_start  # chromatin network in the loop at this iteration
+            # Initial chromatin network from the first iteration (clock of the gates in the bridges, alpha_c), its speeds
+            # from the mRNA clock of the mixture
+            if chrom_on and self.chrom_net is None:
+                if self.chrom_speed_clock:
+                    self._chrom_kbar_clock = self._chrom_clock_speeds(verb=verb)
+                self.chrom_net = self._chrom_initial(vect_t, G_tot)
+            # Chromatin terms ramped in from its start, as flow matching
+            self._chrom_ramp = min(1.0, (n_iter - chrom_start) / min_n_loops) if chrom_act else 0.0
+            if alpha_pool is not None and self.chrom_net is not None and self.chrom_network_mode != 'gates':
+                self._chrom_ramp = 1.0  # single test pass: chromatin terms at their final weight
             # Network targets (one_hot_probas = False) from the EMD basins at the first iteration to the expected modes
             # at min_n_loops: the EM started from the classification EM, not from the flat network of the mixture alone
-            self._target_mix = max(0.0, 1.0 - (n_iter - 1) / max(2 * min_n_loops - 1, 1)) if ramp_targets else 0.0
+            self._target_mix = max(0.0, 1.0 - (n_iter - 1) / max(min_n_loops - 1, 1)) if ramp_targets else 0.0
 
             # Stop only at the end of a cycle of the degradation updates and after the family selections (_ml_windows_done)
             cycle_done = last_deg is None or n_iter - last_deg >= self.refine_in_loop_period
             if model_learning:
                 cycle_done = cycle_done and self._ml_windows_done(n_iter, ml_freeze, last_ml)
-            if (count_end >= count_max and cycle_done) or n_iter > self.max_iter:
+            grn_frozen = separate and count_end >= count_max and cycle_done  # GRN converged, kept in the transport
+            c_ml_done = not chrom_ml or n_iter >= c_ml_freeze  # selection of the families of the regions over
+            chrom_frozen = separate and count_chrom >= count_max and c_ml_done
+            done = (count_end >= count_max and cycle_done) and (not separate or chrom_frozen) and \
+                (not joint_err or c_ml_done)
+            if done or n_iter > self.max_iter:
                 break
 
             # --- Shuffle order of cells for each sample ---
@@ -4613,6 +5562,8 @@ class NetworkModel:
                     for s, N in enumerate(N_full):
                         if time != times[-1]:
                             y_alpha[cnt, offset:offset+N] = y_alpha[cnt, offset + indices_shuffled[s]]
+                            if y_alpha_c is not None:
+                                y_alpha_c[cnt, offset:offset+N] = y_alpha_c[cnt, offset + indices_shuffled[s]]
                         y_prot[cnt * N_tot + offset : cnt * N_tot + offset + N] = y_prot[cnt * N_tot + offset + indices_shuffled[s]]
                         y_kon[cnt * N_tot + offset : cnt * N_tot + offset + N] = y_kon[cnt * N_tot + offset + indices_shuffled[s]]
                         y_rna[cnt * N_tot + offset : cnt * N_tot + offset + N] = y_rna[cnt * N_tot + offset + indices_shuffled[s]]
@@ -4660,6 +5611,11 @@ class NetworkModel:
             for s_, sample in enumerate(samples_id):  # first observed cells of each sample
                 to_keep_for_update[(vect_t == times[first_t[s_]]) & (vect_samples_id == sample)] = True
             y_prot_formodes = np.zeros_like(self.modes)
+            self._chrom_diag = [] if chrom_act and verb else None
+            self._chrom_collect = [] if chrom_act else None  # pairs of the plan of this pass (chromatin)
+            self._chrom_factors = [] if chrom_act else None  # scales of the chromatin term of the transport
+            self._chrom_ratio_raw = {}  # raw ratios of the scales of this pass, per interval
+            _t = perf_counter()
             while not np.array_equal(offset_init, N_full):
                 N_tmp = [min(N_samples[s], N_full[s] - offset_init[s]) for s in range(len(samples_id))]
                 init_cells = [init_cells_full[s][offset_init[s]:offset_init[s] + N_tmp[s]] for s in range(len(samples_id))]
@@ -4679,10 +5635,27 @@ class NetworkModel:
                         intensity_prior=intensity_prior * compute_theta * (1 - hard_forcing_ref),
                         real_cell_batches=real_cell_batches, batch_idx=batch_idx,
                         sim_real_idx=y_real, observed=observed, context=context, alpha_pool=alpha_pool,
-                        reg_factor=self._reg_factor(n_iter, context)
+                        reg_factor=self._reg_factor(n_iter, context), alpha_c_old=y_alpha_c
                     )
 
                 offset_init = [offset_init[s] + N_tmp[s] for s in range(len(samples_id))]
+            _tm['OT'] = perf_counter() - _t
+            if self._chrom_diag:
+                dg = np.array(self._chrom_diag)
+                print(f"  [chromatin] OT spread over sources: network {np.median(dg[:, 0]):.3f}, chromatin "
+                      f"{np.median(dg[:, 1]):.3f} (weight {np.median(dg[:, 2]):.2f}), typical excess cost "
+                      f"{np.median(dg[:, 3]):.3f}, entropic reg {np.median(dg[:, 4]):.3f}"
+                      + (f", targets per source {np.median(dg[:, 5]):.1f}" if dg.shape[1] > 5 else ""))
+            self._chrom_diag = None
+            beta_c = float(self.chrom_ratio_smoothing)
+            frozen_c = self._chrom_ratio_frozen()
+            for key, raw in self._chrom_ratio_raw.items():  # geometric moving average of the ratio per interval
+                lr = float(np.mean(np.log(raw)))
+                prev = self._chrom_ratio_ema.get(key)
+                if prev is not None and frozen_c:  # ramp over: ratio of the interval kept
+                    continue
+                self._chrom_ratio_ema[key] = float(np.exp(lr if prev is None else
+                                                          (1 - beta_c) * np.log(prev) + beta_c * lr))
 
             if alpha_pool is not None:
                 # Single pass: trajectories and alphas are final, only kon_theta of the network remains
@@ -4695,10 +5668,6 @@ class NetworkModel:
             # Stopping error = network term of the OT: cross-entropy against the same targets (those of the network fit:
             # expected modes in soft, else the modes), weighted by gene_weights
             kon_err = fit_targets()[valid]
-            mem_err = None
-            if y_prot_mem is not None:  # nodes of the mRNA memory along the current trajectories
-                refresh_prev_prot(y_prot_mem, memory=True)
-                mem_err = y_prot_mem.select_cells(valid)
             # Flow-matching nodes of the iteration (same nodes for the errors before / after the fit and for the fit)
             fit_net = compute_theta and len(times) > 1
             if fit_net and weight_fm > 0:
@@ -4709,19 +5678,20 @@ class NetworkModel:
             dist_err = None if dist_err is None else (dist_err[0][valid], dist_err[1][valid], dist_err[2][valid],
                                                       dist_err[3])
             self._err_u = self._schedule_u(n_iter + it_shift, context)  # gene weights of the OT of this iteration
-            self._lik_on = n_iter > min_n_loops  # likelihood network cost after the ramp
             self._max_bound_now = self._refine_max_bound(n_iter)  # bound of the refinement corrections
-            err_kw = dict(samples_id=sample_idx, samples_data=y_samples[valid], mem=mem_err, fm=fm_err, dist=dist_err,
+            err_kw = dict(samples_id=sample_idx, samples_data=y_samples[valid], fm=fm_err, dist=dist_err,
                           real=None if y_real is None else np.asarray(y_real)[valid])
             error = self._count_errors_per_sample(y_prot[valid], kon_err, ks, inter, basal, **err_kw)
-            if fit_net:
+            if fit_net and not grn_frozen:  # the GRN frozen once converged ('separate'), kept in the transport
                 # Mean of fits on independent stratified subsamples covering the trajectory states
                 select = model_learning and self._model_learning_due(n_iter, ml_start, ml_freeze)
                 # EBIC sparsity of the network of this update (path from the first fit in place of the refinement)
                 prune = context is None and alpha_pool is None and \
                     self._bic_due(n_iter, min_n_loops, model_learning, ml_freeze, hard_forcing_ref, verb)
                 pruned_in_loop = pruned_in_loop or prune
+                _t = perf_counter()
                 basal, inter, basal_tmp, inter_tmp = fit_theta(weight_fm, basal, inter, select=select, prune=prune)
+                _tm['network'] = perf_counter() - _t
                 if self._mixed_due(n_iter, min_n_loops):
                     self._learn_mixed_variances(lambda: fit_theta(weight_fm, basal, inter, frozen=True), verb)
                     count_end = 0
@@ -4729,21 +5699,45 @@ class NetworkModel:
                     last_ml = n_iter
 
             error_2 = self._count_errors_per_sample(y_prot[valid], kon_err, ks, inter, basal, **err_kw)
+            grn_err, c_part = (error, error_2), None
+            # Iteration from which the errors compare: end of the ramp of the gene weights (u = 1 at n_ramp + 1), after
+            # the network targets the expected modes (_target_mix 0) and the model learning of the GRN; then of the
+            # regions, the chromatin terms ramped in
+            n_ramp = max(gw_base, self._gw_start + min_n_loops - 1)
+            if chrom_on:
+                n_ramp = max(n_ramp, chrom_start - 1 + min_n_loops, c_ml_freeze if chrom_ml else 0)
+            if joint_err and chrom_act and self._chrom_factors:  # 'joint': + the chromatin term at its transport scale
+                iv_e = self._chrom_pairs()
+                if iv_e is not None:
+                    # Scale of the transport of the iteration, frozen from n_ramp (errors of the iterations comparable)
+                    f_c = float(np.mean(self._chrom_factors))
+                    if n_iter >= n_ramp:
+                        if self._joint_factor_ref is None:
+                            self._joint_factor_ref = f_c
+                        f_c = self._joint_factor_ref
+                    c_part = f_c * self._chrom_error(iv_e)
+                    error, error_2 = error + c_part, error_2 + c_part
             errors.append(error_2)
             self.loss_trajectory.append(error_2)
             self.theta_trajectory.append(inter_tmp)
 
+            # Log of the iteration, printed once the chromatin errors are known (end of the iteration)
+            log_it = None
             if verb:
-                print(f"{n_iter}", f"{count_end} | Errors (before, after): {error:.5f}, {error_2:.5f} | alpha mean: {np.mean(y_alpha[0]):.4f}")
                 one = len(N_samples) == 1
                 traj_bs, traj_tot = (N_samples[0], N_full[0]) if one else (list(N_samples), list(N_full))
                 net_log = ""
                 if compute_theta and len(times) > 1:
                     net_bs, n_net, net_tot = self._net_batch_info
                     net_log = f"; net = {net_bs}" + (f" x{n_net} fits" if n_net > 1 else "") + f" (tot = {net_tot})"
-                print(f"  n_cells per batch: traj = {traj_bs} (tot = {traj_tot}){net_log}")
+                log_it = (f"{n_iter} {count_end} | GRN errors (before, after): {grn_err[0]:.5f}, {grn_err[1]:.5f}"
+                          + (" (frozen)" if grn_frozen else ""),
+                          ("" if c_part is None else f" | joint errors (before, after): {error:.5f}, {error_2:.5f}")
+                          + f" | alpha mean: {np.mean(y_alpha[0]):.4f}",
+                          f"  n_cells per batch: traj = {traj_bs} (tot = {traj_tot}){net_log}")
+            chrom_log = ""
 
-            if deg_fit and n_iter >= self.refine_in_loop_start and \
+            if deg_fit and not grn_frozen and n_iter >= self.refine_in_loop_start and \
                     (n_iter - self.refine_in_loop_start) % self.refine_in_loop_period == 0:
                 # Rates (and network) adjusted to the dynamics they generate, before alpha and the modes
                 basal, inter = self._refine_in_loop(y_prot, y_rna, y_kon, y_samples, y_real, valid, times, N_tot,
@@ -4753,16 +5747,10 @@ class NetworkModel:
                 last_deg = n_iter
 
             # --- Update counts for stopping condition if n_iter is high enough ---
-            if count_end >= 1:
+            if count_end >= 1 and not grn_frozen:
                 if (errors[-2] - errors[-1]) < 1e-3:
                     count_end += 1
-            # Unblock the counter once the gene weights of the OT reached their end (2 x min_n_loops with the std stage,
-            # it_shift earlier) and the network targets the expected modes (_target_mix 0 at 2 x min_n_loops)
-            n_ramp = max(min_n_loops, (2 if self.ot_gene_weight_schedule else 1) * min_n_loops - it_shift)
-            if ramp_targets:
-                n_ramp = max(n_ramp, 2 * min_n_loops)
-            if self._fit_likelihood() == 'network+ot':  # errors in the likelihood from min_n_loops + 1 on
-                n_ramp = max(n_ramp, min_n_loops + 1)
+            # Unblock the counter once the terms are ramped in (n_ramp)
             if (count_end < 1) and (n_iter > n_ramp) and (errors[-1] - errors[-2]) > 0:
                 count_end += 1
             n_iter += 1
@@ -4776,9 +5764,17 @@ class NetworkModel:
             d0_br, d1p_br = self._bridge_rates(samples=y_samples)  # per row with rates per sample
             if d0_br is not None:  # bridges: kon levels of the modes (no compression, production d1)
                 modes = y_kon[:, ns:] * self.scale_proteins
-            else:
-                modes = self.adaptive_shrinkage(y_rna[:, ns:] * s1r, y_kon[:, ns:],
-                                                levels=self._levels_rows(ks, y_samples)) / s1r
+            else:  # modes only, in mRNA units
+                modes = y_kon[:, ns:] * self.scale_proteins / s1r
+            chrom_sw = len(times) > 1 and self._chrom_interp_active() and y_alpha_c is not None
+            if chrom_sw:  # switch fractions of the regions first: inference_alpha then follows the new ones
+                for a, b, slots in pairs:
+                    r0, r1 = N_tot * a + slots, N_tot * b + slots
+                    P_src = np.array(y_prot[r0], dtype=float)
+                    P_src[:, :ns] = y_prot[r1, :ns]  # stimuli in force over the interval
+                    y_alpha_c[a][slots] = self.inference_alpha_chrom(
+                        y_alpha_c[a][slots], y_alpha[a][slots], y_real[r0], y_real[r1], P_src, y_prot[r1],
+                        times[b] - times[a])
             if len(times) > 1:
                 # Intervals are independent: one parallel task per (pair of observed times, slots)
                 alpha_fn = inference_alpha_1thread if len(pairs) > 1 else inference_alpha
@@ -4794,6 +5790,21 @@ class NetworkModel:
                         # mRNA of the bridges: rate of the source before alpha_b, of the target after (mrna_dilution)
                         d0_a = self._mrna_dil_rate(_rows(d0_br, r0), b_a)
                         d0_e = self._mrna_dil_rate(_rows(d0_br, r0), b_b)
+                    n_pas_ab = self.n_pas if self.force_n_pas else max(self.n_pas, int(times[b] - times[a]))
+                    # multiome: the gate moves at the switch fractions alpha_c of the regions, the basin at alpha
+                    chrom_ab = kon_ch = None
+                    if chrom_sw:
+                        ac_ab = y_alpha_c[a][slots]
+                        # weights of the update: change of the ungated basin levels (not of the gate)
+                        kon_ch = self._basin_level_pair(ks, y_samples[r0], y_real[r0], y_real[r1], y_kon[r0, ns:],
+                                                        y_kon[r1, ns:])
+                        s1_ab, br = _rows(s1r, r0), d0_br is not None
+                        chrom_ab = self._chrom_rows(
+                            y_real[r0], y_real[r1], ac_ab, self._chrom_klow(ks, y_samples[r0], len(slots), s1_ab, br),
+                            modes[r0], modes[r1], c_a, c_b, rate_a, None if b_a is None else rate_b, s1_ab, br,
+                            d1b=None if b_a is None else rate_a - b_a[:, None], d1p=_rows(d1p_br, r0),
+                            d00=d0_a, d01=d0_e, x0=y_rna[r0, ns:] * gx_a * s1_ab * self.scale_proteins,
+                            x1=y_rna[r1, ns:] * gx_b * s1_ab * self.scale_proteins, P1=y_prot[r1, ns:])
                     return delayed(alpha_fn)(
                             rate_a, s1,
                             y_alpha[a][slots],
@@ -4802,16 +5813,18 @@ class NetworkModel:
                             modes[r0] * c_a, modes[r1] * c_b,
                             basal, inter, ks, times[b] - times[a],
                             tol=self.alpha_threshold,
-                            n_pas = self.n_pas if self.force_n_pas else max(self.n_pas, int(times[b] - times[a])),
+                            n_pas=n_pas_ab,
                             samples_data=y_samples[r0],
                             stim_vals=self._stim_schedule.per_cell(times[b], y_samples[r0]),
                             scale_proteins=self.scale_proteins, d1_end=None if b_a is None else rate_b,
                             d0=d0_a, d1_prod=_rows(d1p_br, r0),
                             rna_to_x=self.scale_proteins, spec=self._spec_grn(),
-                            d0_mem=self._switch_d0(y_samples[r1], b_b), d0_end=d0_e
+                            d0_end=d0_e, chrom=chrom_ab, kon_change=kon_ch
                         )
                 # Same pool size as every other Parallel call: a different n_jobs makes loky respawn workers
+                _t = perf_counter()
                 alphas = Parallel(n_jobs=-1)(alpha_task(a, b, slots) for a, b, slots in pairs)
+                _tm['alpha'] = perf_counter() - _t
                 for (a, b, slots), alpha_ab in zip(pairs, alphas):
                     y_alpha[a][slots] = alpha_ab
             
@@ -4821,49 +5834,86 @@ class NetworkModel:
             kon_vector_formodes = y_prot_formodes.copy()
             kon_vector_formodes[:, ns:] = self._kon_ref_per_sample(y_prot_formodes, ks, inter, basal, 
                                     samples_id=samples_id, samples_data=vect_samples_id)[:, ns:]
-            if y_prot_mem is not None:
-                # kon on the mRNA memory of each target, mean over the trajectory states of each real cell
-                refresh_prev_prot(y_prot_mem, memory=True)
-                rr = np.flatnonzero(valid & (y_real >= 0))
-                sig_b = self._sigma_bar(y_prot[rr], y_prot_mem.select_cells(rr), ks, inter, basal, sample_idx,
-                                        y_samples[rr])
-                cnt = np.bincount(y_real[rr], minlength=len(vect_t))
-                reached = cnt > 0
-                sig_c = np.stack([np.bincount(y_real[rr], weights=sig_b[:, g], minlength=len(vect_t))
-                                  for g in range(G_tot)], axis=1)[reached] / cnt[reached][:, None]
-                kb_c = sigmoid_amplitudes(ks)
-                kb_c = kb_c[np.searchsorted(np.asarray(samples_id), vect_samples_id[reached])] if ks.ndim == 3 \
-                    else kb_c[None]
-                kon_vector_formodes[reached, ns:] = (kb_c[..., 0] + (kb_c[..., 1] - kb_c[..., 0]) * sig_c)[:, ns:]
             print("number of non reached cells", np.sum(to_keep_for_update == 0))
 
+            if chrom_act:  # chromatin network on the pairs of the plan, ancestors of the real cells (E-step)
+                iv = self._chrom_pairs()
+                if iv is not None:
+                    it_c = n_iter - 1  # this iteration (n_iter already advanced)
+                    # Refitted every chrom_fit_period iterations while the GRN is fitted, every one once it is frozen
+                    refit = not chrom_frozen and (grn_frozen or
+                                                  (it_c - chrom_start) % max(int(self.chrom_fit_period), 1) == 0)
+                    err_c = err_c2 = self._chrom_error(iv) if refit else None  # before its fit
+                    if refit:
+                        # Speeds fixed at the mRNA clock; with chrom_kbar_fit, held while the chromatin terms are
+                        # ramped in, then fitted every chrom_kbar_period fits under a constant prior
+                        ramped = it_c >= chrom_start + min_n_loops
+                        free_k = bool(self.chrom_kbar_fit) and ramped and \
+                            n_kbar_fits % max(int(self.chrom_kbar_period), 1) == 0
+                        fit_kw = dict(verb=False, prior_weight=float(self.chrom_kbar_prior_weight),
+                                      kbar_fixed=None if free_k else self.chrom_net['kbar'],
+                                      prune=self.network_bic_in_loop and it_c >= c_prune_start)
+                        period = max(int(self.model_learning_period or 1), 1)
+                        if chrom_ml and c_ml_start <= it_c < c_ml_freeze and (it_c - c_ml_start) % period == 0:
+                            self.chrom_net = self._select_chrom_families(iv, vect_t, cands_c, c_cur, c_pending,
+                                                                         fit_kw, it_c, verb)
+                        else:
+                            self.chrom_net = self._fit_chromatin(iv, vect_t, **fit_kw)
+                        n_kbar_fits += int(ramped)
+                    self._chrom_anc = self._chrom_ancestors(iv, len(vect_t))
+                    if refit:
+                        err_c2 = self._chrom_error(iv)
+                    if separate and refit:  # its counter, as that of the GRN, unblocked once its terms are ramped in
+                        errors_chrom.append(err_c2)
+                        if count_chrom >= 1 and errors_chrom[-2] - errors_chrom[-1] < 1e-3:
+                            count_chrom += 1
+                        if count_chrom < 1 and it_c > max(n_ramp, chrom_start - 1 + min_n_loops) and \
+                                len(errors_chrom) > 1 and errors_chrom[-1] - errors_chrom[-2] > 0:
+                            count_chrom += 1
+                    if refit:
+                        chrom_log = f" | CHROM errors (before, after): {err_c:.5f}, {err_c2:.5f}" + \
+                            (f" (counter {count_chrom})" if separate else "")
+                    elif chrom_frozen:
+                        chrom_log = " | CHROM frozen"
+                    if verb:
+                        net = self.chrom_net
+                        print("  [chromatin] kbar " + np.array2string(net['kbar'][net['fitted']], precision=3) +
+                              ", regulators " + '; '.join(
+                                  ','.join(f"{j}:{net['inter_c'][j, r]:.1f}" for j in np.flatnonzero(net['inter_c'][:, r]))
+                                  or '-' for r in np.flatnonzero(net['fitted'])))
+            if log_it is not None:
+                print(log_it[0] + chrom_log + log_it[1])
+                print(log_it[2])
+            if self.transit_destination_targets:  # direction of each real cell along its trajectories, ramped in
+                self._traj_moves = self._trajectory_moves(y_kon, y_real, pairs, N_tot, len(vect_t)) + \
+                    (self._schedule_u(n_iter + it_shift, start=1),)  # own ramp, from the first iteration
+            _t = perf_counter()
             self._update_basins(kon_vector_formodes, to_keep_for_update, vect_t, vect_samples_id, times, samples_id,
-                                ks, n_iter, kov_cell_mask, it_shift=it_shift)
+                                ks, n_iter, kov_cell_mask, it_shift=it_shift, freeze_u=grn_frozen, freeze_c=chrom_frozen)
+            _tm['basins'] = perf_counter() - _t
+            if log_it is not None:
+                print("  durations (s): " + ", ".join(f"{k} {v:.1f}" for k, v in _tm.items()))
 
 
         # --- Sparsity by EBIC along the path of the regulators (network_bic_pruning_end) ---
         if compute_theta and context is None and alpha_pool is None and len(times) > 1 and \
                 self._bic_end_due(pruned_in_loop, verb):
-            if y_prot_mem is not None:
-                refresh_prev_prot(y_prot_mem, memory=True)
             if weight_fm > 0:  # flow-matching nodes of the current trajectories, as in the network fits
                 refresh_prev_prot()
             basal, inter, inter_tmp = self._bic_prune_network(
                 np.flatnonzero(valid), y_samples, fit_targets(), y_prot, ks, basal, inter, inter_tmp, samples_id,
-                y_real, basal_ref, inter_ref, hard_forcing_ref, ref_constraint_pct, y_prot_mem=y_prot_mem,
+                y_real, basal_ref, inter_ref, hard_forcing_ref, ref_constraint_pct,
                 y_prot_mod=y_prot_prev, weight_fm=weight_fm,
                 dist_targets=self._distribution_targets(y_kon, y_real, y_samples, vect_t_sim, ks, valid),
-                times=vect_t_sim, traj=traj_sim, verb=verb)
+                verb=verb)
             kon_vector = y_kon.copy()
             kon_vector[:, ns:] = self._kon_ref_per_sample(y_prot, ks, inter, basal, samples_id=sample_idx,
                                                           samples_data=y_samples)[:, ns:]
         # Importance of the regulations of the final network (scores of the benchmarks and the reports)
         if compute_theta and context is None and alpha_pool is None and len(times) > 1:
-            if y_prot_mem is not None:
-                refresh_prev_prot(y_prot_mem, memory=True)
             self.importance = self._network_importance(
                 np.flatnonzero(valid), y_samples, fit_targets(), y_prot, ks, basal, inter, samples_id, y_real,
-                basal_ref, inter_ref, y_prot_mem=y_prot_mem, verb=verb)
+                basal_ref, inter_ref, verb=verb)
 
         # --- Growth pass: net growth of the final trajectories given the final network ---
         # Done once, out of the loop: the growth correction is not fed back into the inference
@@ -4889,7 +5939,7 @@ class NetworkModel:
                     intensity_prior=intensity_prior * compute_theta * (1 - hard_forcing_ref),
                     real_cell_batches=real_cell_batches, batch_idx=batch_idx,
                     sim_real_idx=y_real, growth_only=True, observed=observed, context=context, alpha_pool=alpha_pool,
-                    reg_factor=self._reg_factor(n_iter - 1, context)
+                    reg_factor=self._reg_factor(n_iter - 1, context), alpha_c_old=y_alpha_c
                 )[6]
                 offset_init = [offset_init[s] + N_tmp[s] for s in range(len(samples_id))]
             # Virtual states: rate of the interval of observed times that contains them (0 before the first observed
@@ -4911,8 +5961,9 @@ class NetworkModel:
                                                              self._sample_names)
             if verb:
                 for name, c in self.transitions_corrected.items():
+                    fmt = lambda x: 'free' if x is None else f'{x:.5f}'   # None: empty rate, split left free
                     print(f"[fit_network] Transitions of {name} (h^-1), prescribed -> consistent with the plans: " + ', '.join(
-                        f"{a}->{b_} {c['prescribed'][a][b_]:.5f} -> {v:.5f}" for a, row in c['corrected'].items()
+                        f"{a}->{b_} {fmt(c['prescribed'][a][b_])} -> {fmt(v)}" for a, row in c['corrected'].items()
                         for b_, v in row.items()))
         # Prior net rate of each state (rate of its real cell), same layout as R_opt (use_recomputed_proliferation)
         r_prior = getattr(self, '_prolif_net_rate', None)
@@ -4927,6 +5978,18 @@ class NetworkModel:
             Rp[np.isfinite(R_opt_traj) & np.isnan(Rp)] = 0.0
             self.R_prior = Rp
         self.R_states = self.R_opt if self.use_recomputed_proliferation and self.R_opt is not None else self.R_prior
+        # Multiome: the chromatin network is that of the last fit of the loop (the one of the final trajectories), with
+        # the families of its regions (simulations)
+        if chrom_on and self.chrom_net is not None:
+            self.sigma_spec_chrom = self.chrom_net.get('spec_c')
+            if chrom_ml and verb:
+                from ..inference.sigma import family_name
+                from ..multiome.mixture import region_genes
+                genes = [list(self.n_stimuli + g) for g in region_genes(self.chrom_regions)]
+                print("[model_learning] chromatin, selected: " + ', '.join(
+                    f"region {r} (genes {genes[r]}) {family_name(cands_c[c_cur[r]])}"
+                    for r in np.flatnonzero(self.chrom_net['fitted'])))
+        self._chrom_collect = self._chrom_factors = None
         self._target_mix = 0.0  # later steps (final refit, free-running fit) use the expected modes
         # Context of the last iteration, kept fixed by the test-set inference
         if context is None:
@@ -4946,13 +6009,6 @@ class NetworkModel:
             self.inter_tmp = inter_tmp
 
         # --- Store results ---
-        if self.targets_accounting_late_mrna and len(times) > 1:
-            # kon read on the mRNA (reports, NB draws): single lagged node of the class of each target (as the OT, the
-            # free-running fit and the simulations)
-            lag_path = PathProt.zeros(len(vect_t_sim), self._mem_node_count(G_tot, 1), G_tot)
-            refresh_prev_prot(lag_path, memory=True, n_mem=1)
-            kon_vector = kon_vector.copy()
-            kon_vector[:, ns:] = self._kon_read(y_prot, lag_path, ks, inter, basal, sample_idx, y_samples)[:, ns:]
         self.kon_theta = kon_vector
         self.kon_beta = y_kon
         self.rna = y_rna
@@ -4960,6 +6016,7 @@ class NetworkModel:
         self.samples_data = y_samples
         self.times_data = vect_t_sim
         self.alpha = y_alpha
+        self.alpha_c = y_alpha_c
         # Real cell behind each trajectory state and its cell type (stratify later batches)
         self.traj_real_idx = y_real
         self.traj_cell_types = traj_cell_types()
@@ -4969,7 +6026,8 @@ class NetworkModel:
     def _distribution_targets(self, y_kon, y_real, y_samples, vect_t_sim, ks, valid=None):
         """Targets of the distribution term (weight_network_distribution, one_hot_probas = False) of the trajectory
         states: (posteriors (N, G, L), sigmoid targets of the levels (N, G, L) of their real cell, group (N,) =
-        sample x time of each state, -1 without real cell or for a virtual state, weight); None if inactive."""
+        sample x time of each state, -1 without real cell or for a virtual state, weight); None if inactive. Genes with
+        regions (multiome) have no distribution term (one level)."""
         if not self.weight_network_distribution or self.one_hot_probas or y_real is None:
             return None
         out = self._posterior_levels(y_kon, y_real, y_samples, ks)
@@ -4979,6 +6037,8 @@ class NetworkModel:
         kb = sigmoid_amplitudes(ks)
         kb = kb[np.asarray(y_samples, dtype=int)] if np.ndim(ks) == 3 else kb[None]
         tau = sigmoid_target(lev, kb[..., :1], kb[..., 1:])
+        for g in (self.joint_states or {}):  # multiome: gated levels are no distribution of sigma, left out
+            tau[:, g, :] = 0.0
         _, ti = np.unique(vect_t_sim, return_inverse=True)
         keep = np.asarray(y_real) >= 0
         if valid is not None:
@@ -4986,13 +6046,13 @@ class NetworkModel:
         grp = np.where(keep, np.asarray(y_samples, dtype=int) * (ti.max() + 1) + ti, -1)
         return P, tau, grp, float(self.weight_network_distribution)
 
-    def _distribution_error(self, y_prot, mem, ks, inter, basal, samples_id, samples_data, dist):
+    def _distribution_error(self, y_prot, ks, inter, basal, samples_id, samples_data, dist):
         """Distribution term of the stopping error: per cell, sum over the genes of more than two levels (gene
         weights of the cross-entropy, normalised per cell) of the term of the network fit (dist_term)."""
         ns = self.n_stimuli
         sd = self.samples_data if samples_data is None else samples_data
         sid = np.sort(np.unique(sd)) if samples_id is None else np.asarray(samples_id)
-        sig = self._sigma_bar(y_prot, mem, ks, inter, basal, sid, sd)
+        sig = self._sigma_bar(y_prot, ks, inter, basal, sid, sd)
         gw = self._error_gene_weights(ks, sid)[np.searchsorted(sid, sd)]
         wn = gw[:, ns:] / np.maximum(gw[:, ns:].sum(axis=1, keepdims=True), EPS)
         post, tau, grp, lam = dist
@@ -5006,14 +6066,18 @@ class NetworkModel:
     def _network_targets(self, y_kon, y_real):
         """Targets of the network fit and of the free-running fit: kon of the modes of the states, or (one_hot_probas =
         False) their expectation under the posteriors updated by the network, of the real cell y_real of each state
-        (k_low + (k_high - k_low) E[sigma]); y_kon where unavailable."""
-        if self.one_hot_probas or self.modes_soft is None or y_real is None or len(y_real) != len(y_kon):
+        (k_low + (k_high - k_low) E[sigma]); y_kon where unavailable; with transit_destination_targets, those of the
+        modes the cells are going to (_hard_targets)."""
+        if y_real is None or len(y_real) != len(y_kon):
+            return y_kon
+        hard = self.one_hot_probas or self.modes_soft is None
+        if hard and self.modes_target is None:
             return y_kon
         ns = self.n_stimuli
         y_real = np.asarray(y_real, dtype=int)
         yk = np.array(y_kon, copy=True)
         r = y_real >= 0
-        yk[r, ns:] = self._soft_target_modes(y_real[r])[:, ns:]
+        yk[r, ns:] = (self.modes_target[y_real[r]] if hard else self._soft_target_modes(y_real[r]))[:, ns:]
         return yk
 
     def _soft_target_modes(self, rows):
@@ -5021,9 +6085,10 @@ class NetworkModel:
         posteriors updated by the network, started from the EMD basins (classification EM), _target_mix x basin +
         (1 - _target_mix) x expected mode."""
         lam = self._target_mix
+        soft = self.modes_soft if self.modes_soft_target is None else self.modes_soft_target
         if lam <= 0:
-            return self.modes_soft[rows]
-        return lam * self.modes[rows] + (1 - lam) * self.modes_soft[rows]
+            return soft[rows]
+        return lam * self._hard_targets()[rows] + (1 - lam) * soft[rows]
 
     def _soft_targets_missing(self, y_real, where):
         """True (with a warning) when one_hot_probas = False but the posteriors updated by the network are not
@@ -5035,8 +6100,9 @@ class NetworkModel:
         return not ok
 
     def _posterior_levels(self, y_kon, y_real, rows_samples, ks):
-        """Posteriors (N, G, L) and levels (N, G, L) (normalised kon) of the real cell of each state
-        (one_hot_probas = False); states without real cell, and the stimuli, at their y_kon.
+        """Posteriors (N, G, L) and levels (N, G, L) (normalised kon; with transit_destination_targets, the targets of
+        the levels of each real cell, level_targets) of the real cell of each state (one_hot_probas = False); states
+        without real cell, and the stimuli, at their y_kon.
         rows_samples: sample index of each state. None without posteriors."""
         if self.one_hot_probas or self.posteriors_soft is None or y_real is None or len(y_real) != len(y_kon):
             return None
@@ -5051,7 +6117,10 @@ class NetworkModel:
         r = y_real >= 0
         Pr = self.posteriors_soft[y_real[r], ns:, :L]
         P[r, ns:] = Pr / np.maximum(Pr.sum(axis=2, keepdims=True), EPS)
-        lev[r, ns:] = (ks[np.asarray(rows_samples, dtype=int)[r]] if ks.ndim == 3 else ks[None])[:, ns:, :L]
+        if self.level_targets is not None:  # destination targets of the levels of each real cell
+            lev[r, ns:] = self.level_targets[y_real[r], ns:, :L]
+        else:
+            lev[r, ns:] = (ks[np.asarray(rows_samples, dtype=int)[r]] if ks.ndim == 3 else ks[None])[:, ns:, :L]
         return P, lev
 
     def _refine_in_loop(self, y_prot, y_rna, y_kon, y_samples, y_real, valid, times, N_tot, basal, inter, ks,
@@ -5060,7 +6129,7 @@ class NetworkModel:
         refine_in_loop: refine_in_loop_epochs optimizer steps of the free-running fit (_fit_free_running) on the
         windows of sde_max_horizon only (whole time course when it fits), on the modes of
         the current trajectories (their proteins start the windows, their mRNA with explicit mRNA): explicit mRNA when
-        the trajectories are built with the mRNA (inference_mrnas_direct or mrna_bridge) or with
+        the trajectories are built with the mRNA (inference_mrnas_direct) or with
         simulation_mrnas_direct, else the model of the simulations (protein-only PDMP with simulation_stochastic,
         else ODE). Constant rates of that model from the current self.d (protein-only models: d1_eff and
         eps = 1 / (1 + r)), rappel towards the literature (d_literature) in the same units, decreasing along the
@@ -5069,7 +6138,7 @@ class NetworkModel:
         the full (d0, d1) of self.d (ODE: d0 / d1 kept); returns (basal, inter).
         """
         ns = self.n_stimuli
-        mode = 'sde2' if (self.inference_mrnas_direct or self.mrna_bridge
+        mode = 'sde2' if (self.inference_mrnas_direct
                           or (self.simulation_mrnas_direct and self.simulation_stochastic)) else \
             ('sde1' if self.simulation_stochastic else 'ode')
         _, _, k1 = self._mixture_terms()
@@ -5336,11 +6405,6 @@ class NetworkModel:
                 hard_forcing_ref=hard_forcing_ref if hard_forcing_ref is not None else self.hard_forcing_ref,
                 ref_constraint_pct=ref_constraint_pct if ref_constraint_pct is not None else self.ref_constraint_pct,
             )
-        # Precision of the network prior on the levels per (sample, gene) at the end of the training (infer_test, with
-        # the likelihood in the OT)
-        self.net_kappa_samples = self._kappa_samples(len(samples_id)) \
-            if getattr(self, '_net_kappa', None) is not None and getattr(self, '_cell_s', None) is not None else None
-
         # --- Print results (optional) ---
         if verb:
             for title, inter, basal in (("Final", self.inter, self.basal),
@@ -5349,72 +6413,649 @@ class NetworkModel:
                 for c, inter_c in self.condition_networks(inter).items():
                     print(f"  {'' if c is None else f'Condition {c} | '}Interactions:\n", inter_c.T)
                 print("  Basal:\n", basal.mean(axis=0))
+                if title == "Final" and self.chrom_net is not None and self.chrom_regions is not None:
+                    net = self.chrom_net
+                    from ..multiome.mixture import region_genes
+                    genes = [list(self.n_stimuli + g) for g in region_genes(self.chrom_regions)]
+                    print(f"\n[fit_network] Chromatin network (rows: the regions, of the genes {genes}; columns: "
+                          "the regulators):")
+                    print("  Interactions:\n", np.round(np.asarray(net['inter_c'], dtype=float).T, 3))
+                    print("  Basal:\n", np.round(np.asarray(net['basal_c'], dtype=float), 3))
+                    print("  Speeds kbar:\n", np.round(np.asarray(net['kbar'], dtype=float), 4))
+                    if net.get('spec_c') is not None:
+                        from ..inference.sigma import family_name
+                        print("  Families:\n", [family_name(tuple(f)) for f in np.asarray(net['spec_c'])[:len(genes)]])
             
 
     def _fm_fractions(self, alpha, kon_start, kon_stop, Q):
         """
-        Flow-matching nodes (n, Q) of the intervals (time fractions), around the switch of the state, a (n,) = mean of
-        the switching fractions alpha (n, G_genes) of the genes weighted by the size of their change of mode (as
-        birth_alpha; 1/2 if none changes): the first node just after it, a + 0.1 (at a when a >= 1/2), then the others
-        equally spaced on [0, a] and on [a, 1], alternately from [0, a] (2: middle of [0, a]; 3: and of [a, 1]; 4: [0, a]
-        at 1/3 and 2/3; ...): deterministic, without the variance of uniform draws.
+        Flow-matching nodes (n, Q) of the intervals (time fractions, fm_fraction): around the mean switch a (n,) of the
+        state (flow_matching_nodes_position 'mean'), a = mean of the switching fractions alpha (n, G_genes) of the
+        genes weighted by the size of their change of mode (as birth_alpha; 1/2 if none changes), or equally spaced
+        (None).
         """
         ns, tol = self.n_stimuli, self.alpha_threshold
         alpha = np.asarray(alpha, dtype=float)
         w = np.minimum((np.abs(np.asarray(kon_stop)[:, ns:] - np.asarray(kon_start)[:, ns:]) / max(tol, EPS))
                        ** (1 / tol), 1.0)
         a = np.where(w.sum(axis=1) > 0, (w * alpha).sum(axis=1) / np.maximum(w.sum(axis=1), EPS), 0.5)
-        f = np.empty((len(a), Q))
-        f[:, 0] = a + 0.1 * (a < 0.5)
-        n_a, n_b = (Q - 1 + 1) // 2, (Q - 1) // 2
-        for k in range(1, n_a + 1):
-            f[:, k] = a * k / (n_a + 1)
-        for k in range(1, n_b + 1):
-            f[:, n_a + k] = a + (1 - a) * k / (n_b + 1)
-        return f
+        centred = self._fm_centred()
+        return np.stack([fm_fraction(a, q, Q, centred) for q in range(Q)], axis=1)
+
+    def _fm_centred(self):
+        """flow_matching_nodes_position: True for 'mean', False for None (equally spaced nodes)."""
+        pos = self.flow_matching_nodes_position
+        if pos in (None, 'None', 'none', ''):
+            return False
+        if pos == 'mean':
+            return True
+        raise ValueError(f"flow_matching_nodes_position must be 'mean' or None, not {pos!r}")
+
+    def _chrom_binary(self):
+        """Binary regions of the mixture (indices): those of the chromatin network."""
+        return np.flatnonzero(np.sum(np.isfinite(self.chrom_regions['levels']), axis=1) == 2)
+
+    def _chrom_members(self):
+        """Members of the modules of chrom_regions (multiome.modules.Members)."""
+        from ..multiome.modules import members_of
+        return members_of(self.chrom_regions)
+
+    def _fragment_likelihoods(self):
+        """Likelihoods (L0, L1) (N, R) of the member fragments of the real cells closed / open (fragments alone),
+        cached (the data are fixed)."""
+        cr = self.chrom_regions
+        cache = getattr(self, '_fragment_lik_cache', None)
+        if cache is not None and cache[0] is cr['Ym']:
+            return cache[1]
+        out = self._chrom_members().likelihoods(cr['Ym'], cr['capture'])
+        self._fragment_lik_cache = (cr['Ym'], out)
+        return out
+
+    def _chrom_initial(self, vect_t, G_tot):
+        """Chromatin network before any fit (multiome.chromatin_fit.initial_chromatin)."""
+        from ..multiome.chromatin_fit import initial_chromatin
+        return initial_chromatin(self.chrom_regions['post_c'][:, :, 1], vect_t, self._chrom_binary(), G_tot,
+                                 seed=0 if self.seed is None else self.seed, spec_c=self._chrom_spec_now(),
+                                 kbar0=getattr(self, '_chrom_kbar_clock', None))
+
+    def _chrom_spec_now(self):
+        """Families of the opening function of the regions in the loop (sigma.chrom_spec; None: logistic of a linear
+        input, without model_learning_chrom)."""
+        fams = getattr(self, '_chrom_fams', None)
+        return None if fams is None else chrom_spec(fams, *self._chrom_regs)
+
+    @staticmethod
+    def _chrom_soft_pairs(coupling, src_cells, tgt_cells, P_src, P_end, stim_end, dt, mass=0.99, k_max=20):
+        """Pairs of an OT plan coupling (n1, n2) for the chromatin (soft plan): for each source its targets of largest
+        weight up to mass of its row (at most k_max), weights summing to the number of targets of the batch; nodes (n, 2,
+        G_tot) = source proteins P_src and end proteins P_end (n1, n2, genes), both with the stimuli stim_end in force
+        over the interval from its start (t_j+), as the two-node chromatin bridge of the transport cost."""
+        C = np.maximum(np.asarray(coupling, dtype=float), 0.0)
+        if C.sum() <= 0:
+            return None
+        rows, cols = [], []
+        for i in range(C.shape[0]):
+            order = np.argsort(-C[i])
+            cum = np.cumsum(C[i, order])
+            if cum[-1] <= 0:
+                continue
+            k = min(int(np.searchsorted(cum, mass * cum[-1])) + 1, k_max)
+            rows.append(np.full(k, i))
+            cols.append(order[:k])
+        if not rows:
+            return None
+        rows, cols = np.concatenate(rows), np.concatenate(cols)
+        w = C[rows, cols]
+        w = w / w.sum() * len(tgt_cells)
+        stim = np.broadcast_to(np.asarray(stim_end, dtype=float), (len(rows), len(stim_end)))
+        start = np.array(np.asarray(P_src, dtype=float)[rows])
+        start[:, :len(stim_end)] = stim  # stimuli in force over the interval from its start, as the bridges of the GRN
+        end = np.concatenate([stim, P_end[rows, cols]], axis=1)
+        return dict(nodes=np.stack([start, end], axis=1), dt=np.full(len(rows), dt),
+                    src=np.asarray(src_cells)[rows], tgt=np.asarray(tgt_cells)[cols], w=w)
+
+    def _chrom_pairs(self):
+        """Pairs of the plans of the last transport pass (_chrom_soft_pairs of every batch), None without any."""
+        parts = getattr(self, '_chrom_collect', None)
+        if not parts:
+            return None
+        return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+
+    def _select_chrom_families(self, iv, vect_t, cands, cur, pending, fit_kw, it, verb=True):
+        """Model learning of the chromatin opening function at iteration it: the chromatin network fitted on the pairs
+        iv with every candidate family cands for every region, scored per region by the chromatin term of the
+        transport on these pairs (_chrom_error: the data of the fit); a region changes family as a GRN target
+        (_switch_families: model_learning_margin at two consecutive selections; cur, pending updated in place).
+        Returns the network of the current families, each region from the fit of its family."""
+        from ..inference.sigma import family_name
+        R = len(cur)
+        nets, scores = [], np.full((len(cands), R), np.inf)
+        for f, fam in enumerate(cands):
+            net_f = self._fit_chromatin(iv, vect_t, spec_c=chrom_spec(np.tile(np.array(fam, dtype=float), (R, 1)),
+                                                                      *self._chrom_regs), **fit_kw)
+            nets.append(net_f)
+            sc = self._chrom_error(iv, net=net_f, per_region=True)
+            scores[f] = np.where(np.isfinite(sc), sc, np.inf)
+        self._switch_families(cur, scores, np.isfinite(scores).all(axis=0), pending)
+        self._chrom_fams = np.array([cands[c] for c in cur], dtype=float)
+        net = {k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v) for k, v in nets[0].items()}
+        for r in range(R):
+            src = nets[cur[r]]
+            for k in ('basal_c', 'kbar', 'kbar_min', 'lam', 'loglik', 'fitted', 'first_fit', 'flat'):
+                if k in net:
+                    net[k][r] = src[k][r]
+            net['inter_c'][:, r] = src['inter_c'][:, r]
+        net['spec_c'] = self._chrom_spec_now()
+        if verb:
+            counts = ', '.join(f"{family_name(c)}: {int(np.sum(cur == f))}" for f, c in enumerate(cands))
+            print(f"[model_learning] chromatin, iteration {it}: families of the regions {counts}")
+        return net
+
+    def _chrom_ratio_frozen(self):
+        """True once the chromatin terms are ramped in (_chrom_ramp 1, and the test pass): the ratio of the scales of
+        the network and chromatin terms of the transport is then kept per interval (_chrom_ratio_ema), so that the weight
+        of the chromatin term no longer drifts (a median of a sharp chromatin term relative to its best source falls
+        towards 0)."""
+        return float(getattr(self, '_chrom_ramp', 0.0)) >= 1.0
+
+    def _chrom_error(self, iv, net=None, per_region=False):
+        """Chromatin error of the stopping criterion: the chromatin term of the transport on the pairs iv of the plans
+        (_chrom_pairs) under the chromatin network net (None: the current one) (multiome.chromatin_fit.chromatin_nll);
+        per_region: the term of each region."""
+        from ..multiome.chromatin_fit import chromatin_nll
+        cr = self.chrom_regions
+        return chromatin_nll(self.chrom_net if net is None else net, iv['nodes'], iv['dt'], iv['src'], iv['tgt'],
+                             iv.get('w', np.ones(len(iv['src']))), cr['post_c'][:, :, 1], cr['Ym'], cr['capture'],
+                             self._chrom_members(), per_region=per_region, readout=self._chrom_readout())
+
+    def _fit_chromatin(self, iv, vect_t, verb=True, prior_weight=1.0, kbar_fixed=None, prune=False, spec_c=None):
+        """Chromatin network of the binary regions (multiome.chromatin_fit) on the pairs iv of the plans (_chrom_pairs),
+        each weighted by the cells at its end time over the intervals ending there (or the weights of the pairs of the
+        plans); refinement (prune False) or EBIC path (prune True) with the settings of the network fits (each region
+        capped at network_bic_max_regulators in both); spec_c:
+        families of the regions (None: the current ones, _chrom_spec_now)."""
+        from ..multiome.chromatin_fit import fit_chromatin_network
+        nodes, dt, src, tgt = iv['nodes'], iv['dt'], iv['src'], iv['tgt']
+        vect_t = np.asarray(vect_t, dtype=float)
+        if 'w' in iv:  # pairs of the plans: their weights
+            w = np.asarray(iv['w'], dtype=float)
+        else:
+            t_end = vect_t[tgt]
+            ends, n_int = np.unique(t_end, return_counts=True)
+            per = {t: np.sum(vect_t == t) / n for t, n in zip(ends, n_int)}
+            w = np.array([per[t] for t in t_end])
+        cr = self.chrom_regions
+        if self.chrom_stationary_start:
+            nodes, dt, src, tgt, w = self._chrom_stationary_rows(nodes, dt, src, tgt, w, vect_t)
+        binary = self._chrom_binary()
+        if verb and len(binary) < len(cr['levels']):
+            print(f"[chromatin] Warning: {len(cr['levels']) - len(binary)} region(s) with intermediate levels not fitted "
+                  "(binary regions only for now)")
+        return fit_chromatin_network(nodes, dt, src, tgt, w, cr['post_c'][:, :, 1], cr['Ym'], cr['capture'],
+                                     self._chrom_members(), vect_t, binary, own=self._region_own(),
+                                     qut_level=self.chrom_qut_level, ebic_gamma=self.network_bic_gamma,
+                                     seed=0 if self.seed is None else self.seed, verb=verb,
+                                     prior_weight=prior_weight, kbar_fixed=kbar_fixed,
+                                     network_ridge=self.chrom_network_ridge, prune=prune, relaxed=bool(self.network_relaxed),
+                                     max_bound=float(self.max_bound), refine_max_bound=float(self.refine_max_bound),
+                                     tie=self.network_bic_tie, min_intensity=float(self.seuil_min_network_intensity),
+                                     self_reg=bool(self.chrom_self_regulation),
+                                     debias=bool(self.network_bic_debias_bound),
+                                     debias_steps=int(self.network_bic_debias_steps),
+                                     debias_joint=bool(self.network_bic_debias_joint),
+                                     ordered=bool(self.network_bic_ordered),
+                                     spec_c=self._chrom_spec_now() if spec_c is None else spec_c,
+                                     no_regulators=self._chrom_constant(), mu_r=self._chrom_speed_centres(),
+                                     readout=self._chrom_readout(), prior=self._chrom_prior(),
+                                     max_regulators=self.network_bic_max_regulators)
+
+    def _chrom_prior(self):
+        """Prior weights (G_tot, R) of the chromatin network (ref_network_chrom) as the GRN uses ref_network: the rows of
+        the stimuli at self.stimulus, the self-regulation of each region allowed (weight 1 at least), raised to
+        prior_network_pen (signed_floor); None without ref_network_chrom."""
+        ref = getattr(self, 'ref_network_chrom', None)
+        cr = self.chrom_regions
+        if ref is None or cr is None:
+            return None
+        P = np.array(ref, dtype=float)
+        ns = self.n_stimuli
+        P[:ns, :] = self.stimulus
+        for r, own in enumerate(self._region_own()):  # the genes of each region allowed at full weight
+            P[own, r] = np.where(np.abs(P[own, r]) < 1.0, 1.0, P[own, r])
+        return signed_floor(P, self.prior_network_pen)
+
+    def _chrom_readout(self, force=False):
+        """Likelihoods (L0, L1 (N, R)) closed / open of the data of the real cells on their regions read by the joint
+        mixture (multiome.chromatin_fit.readout_likelihoods, groups sample x time) and the samplers (R,) of their null
+        draws (JointReadoutSampler; None for the regions without joint states), cached (the posteriors of the mixture
+        are fixed); None with chrom_rna_readout False (force: computed anyway)."""
+        cr = self.chrom_regions
+        if (not self.chrom_rna_readout and not force) or cr is None:
+            return None
+        cache = getattr(self, '_readout_cache', None)
+        if cache is not None and cache[0] is cr['post_c']:
+            return cache[1]
+        from ..multiome.chromatin_fit import readout_likelihoods, JointReadoutSampler
+        post = np.asarray(cr['post_c'][:, :, 1], dtype=float)
+        t = np.asarray(self._real_t, dtype=float)
+        s = getattr(self, '_real_sample_idx', None)
+        s = np.zeros(len(t), dtype=int) if s is None or len(s) != len(t) else np.asarray(s, dtype=int)
+        groups = np.unique(np.stack([s, t], axis=1), axis=0, return_inverse=True)[1].ravel()
+        L0, L1, pi = readout_likelihoods(post, groups)
+        samplers = [None] * post.shape[1]
+        js_all, ns = self.joint_states or {}, self.n_stimuli
+        mem = self._chrom_members()
+        for r, own in enumerate(self._region_own()):  # a shared region: drawn under its first gene
+            if not len(own):
+                continue
+            g = int(own[0]) - ns
+            js = js_all.get(ns + int(g))
+            if js is None or js.get('rna') is None or r not in set(np.asarray(js['regions'], dtype=int)):
+                continue
+            regs = np.asarray(js['regions'], dtype=int)
+            lv = [np.asarray(row)[np.isfinite(row)] for row in np.asarray(cr['levels'], dtype=float)[regs]]
+            Wu = np.stack([np.asarray(js['wu'][float(x)], dtype=float) for x in t])
+            Wc = np.stack([np.asarray(js['wc'][float(x)], dtype=float) for x in t])
+            parts = []
+            for rr in regs:  # members of each module of the gene: one peak at a = 1 read alone
+                _, a_r, e_r = mem.subset(int(rr))
+                parts.append((None, float(e_r[0])) if len(a_r) == 1 and a_r[0] == 1.0 else (a_r, e_r))
+            samplers[r] = JointReadoutSampler(Wu, Wc, js['rna'], float(self.a[-1, ns + int(g)]), lv, parts,
+                                              js['combos'], int(np.flatnonzero(regs == r)[0]), cr['capture'],
+                                              mem.copies, pi[:, r])
+        out = (L0, L1, samplers)
+        self._readout_cache = (cr['post_c'], out)
+        return out
+
+    def _chrom_stationary_rows(self, nodes, dt, src, tgt, w, vect_t):
+        """Intervals plus the stationary-start rows of the cells at the first time of their sample
+        (multiome.chromatin_fit.stationary_start; vect_t: times of the real cells)."""
+        from ..multiome.chromatin_fit import stationary_start
+        vect_t = np.asarray(vect_t, dtype=float)
+        s = getattr(self, '_real_sample_idx', None)
+        s = np.zeros(len(vect_t), dtype=int) if s is None or len(s) != len(vect_t) else np.asarray(s, dtype=int)
+        first = np.zeros(len(vect_t), dtype=bool)
+        for k in np.unique(s):
+            first |= (s == k) & (vect_t == vect_t[s == k].min())
+        return stationary_start(nodes, dt, src, tgt, w, first)
+
+    def _chrom_speed_centres(self):
+        """Logs (R,) of the centres of the speed priors of the loop fits: the speeds of the in-loop free-running fit,
+        else those of the mRNA clock (NaN: the default centre); None without any."""
+        out = None
+        for k in (getattr(self, '_chrom_kbar_clock', None), getattr(self, '_chrom_kbar_prior', None)):
+            if k is not None:
+                k = np.asarray(k, dtype=float)
+                out = np.where(np.isfinite(k) & (k > 0), np.log(np.where(k > 0, k, 1.0)), np.nan if out is None
+                               else out)
+        return out
+
+    def _chrom_kbar_ref(self, R):
+        """Speeds (R,) of reference of the in-loop free-running fit (its rappel): those of the mRNA clock, else the
+        prior centre of the sampling times."""
+        from ..multiome.chromatin_fit import speed_prior_centre
+        ref = np.full(R, np.exp(speed_prior_centre(self._real_t)))
+        clock = getattr(self, '_chrom_kbar_clock', None)
+        if clock is not None:
+            ok = np.isfinite(clock) & (np.asarray(clock) > 0)
+            ref[ok] = np.asarray(clock)[ok]
+        return ref
+
+    def _chrom_clock_speeds(self, verb=True):
+        """Speeds (R,) of the binary regions from the mRNA clock of infer_mixture (chrom_regions['clock_kbar']); NaN
+        elsewhere."""
+        cr = self.chrom_regions
+        R = len(cr['levels'])
+        out = np.full(R, np.nan)
+        binary = np.asarray(self._chrom_binary(), dtype=int)
+        out[binary] = np.asarray(cr.get('clock_kbar', np.full(R, np.nan)), dtype=float)[binary]
+        if verb:
+            print("[chromatin] speeds of the regions from the mRNA clock of infer_mixture: " + ', '.join(
+                f"region {r} {out[r]:.3g}" for r in binary))
+        return out
+
+    def _chrom_constant(self):
+        """Regions without variability (R,) bool: their minority level (posterior > 0.5) below chrom_min_level_fraction
+        of the cells; fitted without regulators."""
+        p_open = self.chrom_regions['post_c'][:, :, 1]
+        frac = np.minimum(np.mean(p_open > 0.5, axis=0), np.mean(p_open < 0.5, axis=0))
+        return frac < float(self.chrom_min_level_fraction)
+
+    def _chrom_ancestors(self, iv, n_cells):
+        """Open probability (n_cells, R) of each real cell and region from its ancestors: the open posterior of the
+        source of each interval ending at the cell propagated along its bridge by the chromatin network, mean over
+        these intervals (NaN without ancestor or for the regions not fitted)."""
+        from ..multiome.chromatin_fit import open_after
+        p = open_after(self.chrom_net, iv['nodes'], iv['dt'], self.chrom_regions['post_c'][iv['src'], :, 1])
+        ok = np.isfinite(p)
+        w = np.asarray(iv.get('w', np.ones(len(p))), dtype=float)[:, None]  # weights of the pairs of the plans
+        tot, cnt = np.zeros((n_cells, p.shape[1])), np.zeros((n_cells, p.shape[1]))
+        np.add.at(tot, iv['tgt'], np.where(ok, p * w, 0.0))
+        np.add.at(cnt, iv['tgt'], ok * w)
+        return np.where(cnt > 0, tot / np.where(cnt > 0, cnt, 1.0), np.nan)
+
+    def _chrom_ot_kwargs(self, src_cells, tgt_cells, P_src, dt, stim=None):
+        """Multiome arguments of my_otdistance: gates of the sources (direct term with the mRNA), and with a chromatin
+        network the two-node chromatin bridge of each pair (source part chrom_a, end weight chrom_w1, likelihoods of
+        the fragments of the targets closed / open, network) for the sources src_cells (proteins P_src (n1, G_tot),
+        stimuli included, replaced by stim, those in force over the interval) and the targets tgt_cells over an
+        interval of length dt; {} without regions."""
+        from ..multiome.chromatin_fit import bridge_terms
+        ns, gates = self.n_stimuli, self._gates_now()
+        if gates is None:
+            return {}
+        out = dict(gate_init=np.ascontiguousarray(gates[src_cells, ns:], dtype=np.float64))
+        net, cr = self.chrom_net, self.chrom_regions
+        ramp = float(getattr(self, '_chrom_ramp', 1.0))
+        if net is None or cr is None or not np.any(net['fitted']) or not self.weight_chromatin_cost or ramp <= 0:
+            return out
+        fit = np.asarray(net['fitted'], dtype=bool)
+        D, w0, w1 = bridge_terms(net, dt)
+        theta = np.where(fit[None, :], net['inter_c'], 0.0)
+        basal = np.where(fit, net['basal_c'], 0.0)
+        P_src = np.array(P_src, dtype=float)
+        if stim is not None:
+            P_src[:, :len(stim)] = stim
+        spec_c = net.get('spec_c')
+        z_src = basal[None, :] + (P_src @ theta if spec_c is None else np.stack(
+            [chrom_features(P_src, r, spec_c) @ theta[:, r] for r in range(len(basal))], axis=1))
+        sig_src = 1.0 / (1.0 + np.exp(-np.clip(z_src, -50, 50)))
+        a = np.where(fit[None, :], cr['post_c'][src_cells, :, 1] * D[None, :] + w0[None, :] * sig_src, 0.5)
+        rd = self._chrom_readout()
+        if rd is not None:  # data of the targets read by the joint mixture (fragments and mRNA)
+            L0, L1 = rd[0][tgt_cells], rd[1][tgt_cells]
+        else:
+            L0, L1 = (x[tgt_cells] for x in self._fragment_likelihoods())
+        f = lambda x: np.ascontiguousarray(x, dtype=np.float64)
+        out.update(chrom_a=f(a), chrom_w1=f(np.where(fit, w1, 0.0)), chrom_L0=f(np.where(fit[None, :], L0, 1.0)),
+                   chrom_L1=f(np.where(fit[None, :], L1, 1.0)), chrom_theta=f(theta), chrom_basal=f(basal),
+                   chrom_spec=f(np.zeros((0, 3)) if spec_c is None else spec_c),
+                   chrom_scale=ramp * float(self.weight_chromatin_cost))
+        return out
 
     def _fill_path_prot(self, path, idx_next, alpha, delta_t, d1, P0, M0, M1, mode_init, mode_end, s, d1_end=None,
                         alpha_b=None, d0=None, P1=None, d1_prod=None, stim_end=None, kon_start=None, kon_stop=None,
-                        fractions=None, weights=None, kon_switch=None, d0_end=None):
+                        d0_end=None, gate_start=None, gate_stop=None, chrom=None):
         """
         Flow matching: path.nodes.shape[1] nodes in each interval ending at rows idx_next (_fm_fractions) and fill the
         protein states of every gene there (each gene switching at its own alpha, stimuli at their end value
         stim_end), the kon of each target in force at each node (kon_start, mode of the start state, before its
-        switch; kon_stop, that of the end state, after it), and equal weights 1 / Q on the nodes (0 on the end
+        switch; kon_stop, that of the end state, after it), with gate_start / gate_stop (N, G_genes) (multiome) the gate
+        of each target in force there, consistent with its kon (start cell before its switch, end cell after it: the
+        effective switch moves the gate and the basin together), and equal weights 1 / Q on the nodes (0 on the end
         state). Arrays P0..mode_end and alpha are (N, G_genes); d1 / d1_end: relaxation rates before / after the
         switch of the birth rate at alpha_b (birth_alpha), d1_end=None: no dilution. d0 given: mRNA bridges
         (prot_bridge, production d1_prod) conditioned on the end proteins P1, M0 / M1 being the mRNA in kon units
         and mode_init / mode_end the kon levels, the mRNA relaxing at d0 before alpha_b and d0_end after (mrna_dilution;
-        None = d0); else the flow of find_next_prot (prot_along).
-        fractions (n, Q) and weights (n, Q + 1, G) given (mRNA memory, _memory_nodes): nodes at these time fractions,
-        with these weights, instead of _fm_fractions and equal weights; fractions (n, Q, G_genes): per gene.
-        kon_switch (n, G_genes): fractions at which kon switches, before alpha when the forcing is the mRNA level
-        (kon_switch_fraction, targets_accounting_late_mrna); None: at alpha.
+        None = d0); else the flow of find_next_prot (prot_along). chrom (multiome, _chrom_rows): the genes with a
+        changing region on their chromatin segments, their gate moving at the switch fractions of their regions.
         """
         ns = self.n_stimuli
         Qn = path.nodes.shape[1]
         rows = np.asarray(idx_next)
-        f = self._fm_fractions(alpha, kon_start, kon_stop, Qn) if fractions is None else fractions  # time fractions
+        f = self._fm_fractions(alpha, kon_start, kon_stop, Qn)
         for q in range(Qn):
-            tau = delta_t * (f[:, q:q + 1] if f.ndim == 2 else f[:, q])
+            tau = delta_t * f[:, q:q + 1]
             if d0 is not None:
                 P = prot_bridge(self.d[1, ns:] if d1_prod is None else d1_prod, d0, d0 if d0_end is None else d0_end, d1,
                                 d1 if d1_end is None else d1_end, P0, M0, M1, mode_init, mode_end, alpha,
                                 alpha if alpha_b is None else alpha_b, delta_t, tau, P1)
             else:
                 P = prot_along(d1, P0, mode_init, mode_end, alpha, s, delta_t, tau, d1_end=d1_end, alpha_b=alpha_b)
+            P = prot_chrom_override(P, chrom, alpha, alpha if alpha_b is None else alpha_b, P0, delta_t, tau)
             path.nodes[rows, q, :ns] = stim_end
             path.nodes[rows, q, ns:] = P
-        sw = np.asarray(alpha if kon_switch is None else kon_switch, dtype=float)
-        after = (f[:, :, None] if f.ndim == 2 else f) >= sw[:, None, :]  # kon switched
+        after = f[:, :, None] >= np.asarray(alpha, dtype=float)[:, None, :]  # kon switched
         path.kon[rows, :, ns:] = np.where(after, np.asarray(kon_stop)[:, None, ns:], np.asarray(kon_start)[:, None, ns:])
-        if weights is not None:
-            path.weights[rows] = weights
-            return
+        if gate_start is not None:  # gate in force, switched with the kon
+            if path.gate is None:
+                path.gate = np.ones(path.kon.shape)
+            if chrom is None:
+                path.gate[rows, :, ns:] = np.where(after, np.asarray(gate_stop)[:, None, :],
+                                                   np.asarray(gate_start)[:, None, :])
+            else:  # at the switches of the regions of the gene (at alpha without changing region)
+                g_out = np.empty((len(rows), Qn, np.shape(alpha)[1]))
+                chrom_gates_rows(np.ascontiguousarray(f, dtype=np.float64), np.ascontiguousarray(alpha, dtype=np.float64),
+                                 chrom['ac'], chrom['c0'], chrom['c1'], chrom['reg'], chrom['dims'], chrom['gtab'],
+                                 np.ascontiguousarray(gate_start, dtype=np.float64),
+                                 np.ascontiguousarray(gate_stop, dtype=np.float64), g_out)
+                path.gate[rows, :, ns:] = g_out
+                # Effective kon targets at the nodes: basin level of the side of alpha gated at the node (the targets
+                # are gated levels); transition states of u keep the target and gate of their side
+                ks0, ks1 = np.asarray(kon_start, dtype=float)[:, None, ns:], np.asarray(kon_stop, dtype=float)[:, None, ns:]
+                gs0, gs1 = np.asarray(gate_start, dtype=float)[:, None, :], np.asarray(gate_stop, dtype=float)[:, None, :]
+                kl = np.broadcast_to(np.asarray(chrom['klow_kon'], dtype=float), ks0[:, 0].shape)[:, None, :]
+                k_side, g_side = np.where(after, ks1, ks0), np.where(after, gs1, gs0)
+                k_oth, g_oth = np.where(after, ks0, ks1), np.where(after, gs0, gs1)
+                u = np.where(g_side > 1e-6, kl + (k_side - kl) / np.maximum(g_side, 1e-6),
+                             np.where(g_oth > 1e-6, kl + (k_oth - kl) / np.maximum(g_oth, 1e-6), np.nan))
+                tr = np.where(after, np.asarray(chrom['tr1'])[:, None, :], np.asarray(chrom['tr0'])[:, None, :]) > 0
+                moved = (np.abs(g_out - g_side) > 1e-12) & np.isfinite(u) & ~tr
+                path.kon[rows, :, ns:] = np.where(moved, kl + (np.nan_to_num(u) - kl) * g_out, k_side)
+                path.gate[rows, :, ns:] = np.where(tr, g_side, g_out)
         path.weights[rows, 0] = 0.0
         path.weights[rows, 1:] = 1.0 / Qn
 
-    def estimate_trajectories(self, y_prot, times, d1, N=100, kon_beta=None, s=None, birth=None, lag_d0=None):
+    def _chrom_switch_fraction(self, r, P_src, P_end, dt, opening, K=50):
+        """Mean time fraction (n,) of the switch of the binary region r over intervals of lengths dt (n,) (proteins at
+        their start and end P_src, P_end (n, G_tot)), given that it is closed at the start and open at the end (opening)
+        or the reverse, under the chromatin network: rates kbar sigma (opening) and kbar (1 - sigma) (closing), sigma
+        linear between its values at the two nodes (the two-node bridge of the chromatin fit), a single switch."""
+        from scipy.special import expit as _expit
+        net = self.chrom_net
+        th, b, kb = net['inter_c'][:, r], net['basal_c'][r], net['kbar'][r]
+        spec_c = net.get('spec_c')
+        s0, s1 = _expit(b + chrom_features(P_src, r, spec_c) @ th), _expit(b + chrom_features(P_end, r, spec_c) @ th)
+        f = (np.arange(K) + 0.5) / K
+        sig = s0[:, None] * (1 - f)[None, :] + s1[:, None] * f[None, :]  # (n, K)
+        out_rate = sig if opening else 1.0 - sig  # leaving the start state
+        stay_end = 1.0 - sig if opening else sig  # leaving the end state
+        kT = (kb * np.asarray(dt, dtype=float))[:, None] / K
+        before = np.cumsum(out_rate, axis=1) - 0.5 * out_rate
+        after = np.cumsum(stay_end[:, ::-1], axis=1)[:, ::-1] - 0.5 * stay_end
+        logw = -kT * before + np.log(np.maximum(out_rate, 1e-300)) - kT * after
+        w = np.exp(logw - logw.max(axis=1, keepdims=True))
+        return (w * f[None, :]).sum(axis=1) / w.sum(axis=1)
+
+    def _chrom_interp_active(self):
+        """Chromatin switches inside the intervals (alpha_c): joint states and a chromatin network, the initial one
+        included (theta = 0: switch times under constant rates, no regulator)."""
+        net = getattr(self, 'chrom_net', None)
+        return bool(self.joint_states) and getattr(self, 'alpha_c', None) is not None and net is not None
+
+    def _n_chrom_regions(self):
+        """Number of regions (global indices of the joint states and of the chromatin network)."""
+        cr = getattr(self, 'chrom_regions', None)
+        if cr is not None and cr.get('levels') is not None:
+            return int(np.shape(cr['levels'])[0])
+        return 1 + max((int(np.max(J['regions'])) for J in self.joint_states.values() if len(J['regions'])), default=-1)
+
+    def _chrom_layout(self):
+        """Region slots of the genes (G_genes rows): reg (G, Rmax) region of each slot (-1: none), dims (G, Rmax) its
+        number of states, gtab (G, Mmax) hard gate of each raveled chromatin state (combos of the joint states)."""
+        key = id(self.joint_states)
+        cache = getattr(self, '_chrom_layout_cache', None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        ns, G = self.n_stimuli, self.d.shape[1] - self.n_stimuli
+        Rm = max(1, max(len(J['regions']) for J in self.joint_states.values()))
+        dims_all = {g: np.asarray(J['combos'], dtype=int).max(axis=0) + 1 for g, J in self.joint_states.items()}
+        Mm = max(1, max(int(np.prod(d)) for d in dims_all.values()))
+        reg, dims, gtab = np.full((G, Rm), -1, dtype=np.int64), np.ones((G, Rm), dtype=np.int64), np.ones((G, Mm))
+        for g, J in self.joint_states.items():
+            k = len(J['regions'])
+            reg[g - ns, :k], dims[g - ns, :k] = np.asarray(J['regions'], dtype=int), dims_all[g]
+            combos = np.asarray(J['combos'], dtype=int)
+            gtab[g - ns, np.ravel_multi_index(combos.T, dims[g - ns, :k])] = np.asarray(J['gate'], dtype=float)  # padded slots: dims 1
+        lay = dict(reg=reg, dims=dims, gtab=gtab)
+        self._chrom_layout_cache = (key, lay)
+        return lay
+
+    def _chrom_slots(self, real):
+        """States (n, G_genes, Rmax) of the region slots of the genes for the real cells real (n,) (combos of their
+        joint basins); -1 for the rows without real cell and the empty slots."""
+        ns, lay = self.n_stimuli, self._chrom_layout()
+        real = np.asarray(real, dtype=int)
+        out = np.full((len(real),) + lay['reg'].shape, -1, dtype=np.int64)
+        ok = real >= 0
+        for g, J in self.joint_states.items():
+            k = len(J['regions'])
+            bc = np.asarray(J['basin_c'], dtype=int)
+            out[ok, g - ns, :k] = np.asarray(J['combos'], dtype=int)[bc[real[ok]]]
+        return out
+
+    def _chrom_transit(self, real):
+        """(n, G_genes) int: 1 where the joint basin of the real cell (real (n,), -1: none) is a transition state of u,
+        whose RNA does not follow the gate."""
+        ns = self.n_stimuli
+        real = np.asarray(real, dtype=int)
+        out = np.zeros((len(real), self.d.shape[1] - ns), dtype=np.int64)
+        ok = real >= 0
+        for g, J in self.joint_states.items():
+            if J.get('basin_u') is None or not np.any(J['transit']):
+                continue
+            out[ok, g - ns] = np.asarray(J['transit'], dtype=bool)[np.asarray(J['basin_u'], dtype=int)[real[ok]]]
+        return out
+
+    def _region_levels(self, real):
+        """Accessibility level (n, R) of each region for the real cells real (n,) (state of the joint basin of the
+        first gene of the region, its level in chrom_regions['levels'], else state / (number of states - 1)); NaN for
+        the rows without real cell and the regions of no gene."""
+        from ..multiome.fragments import region_levels
+        cr = getattr(self, 'chrom_regions', None)
+        return region_levels(self.joint_states, None if cr is None else cr.get('levels'), self._n_chrom_regions(), real)
+
+    def _shared_followers(self):
+        """Genes holding shared regions (multiome): {gene: [(slot of the region in the gene, first gene of the region,
+        its slot there)]}, the first gene (lowest column) of each region updating its state; {} without shared region."""
+        owner, out = {}, {}
+        for g in sorted(self.joint_states or {}):
+            for j, r in enumerate(np.asarray(self.joint_states[g]['regions'], dtype=int)):
+                if int(r) not in owner:
+                    owner[int(r)] = (g, j)
+                else:
+                    out.setdefault(g, []).append((j,) + owner[int(r)])
+        return out
+
+    def _region_own(self):
+        """Columns (stimuli first) of the genes of each region of chrom_regions (list of R arrays; a shared region:
+        several): their proteins are the self-regulations of the region."""
+        from ..multiome.mixture import region_genes
+        return [self.n_stimuli + g for g in region_genes(self.chrom_regions)]
+
+    def _region_gene_alpha(self, alpha):
+        """Mean switching fraction (..., R) of the genes of each region from alpha (..., G_genes) (1/2 for the regions
+        of no gene)."""
+        reg = self._chrom_layout()['reg']
+        R = self._n_chrom_regions()
+        num, cnt = np.zeros(alpha.shape[:-1] + (R,)), np.zeros(R)
+        for gi, k in zip(*np.nonzero(reg >= 0)):
+            num[..., reg[gi, k]] += alpha[..., gi]
+            cnt[reg[gi, k]] += 1
+        return np.where(cnt > 0, num / np.maximum(cnt, 1), 0.5)
+
+    def _init_alpha_c(self, alpha):
+        """Switch fractions of the regions (T - 1, N, R) at the start: the mean alpha of their genes; None without
+        joint states."""
+        if not self.joint_states:
+            return None
+        return self._region_gene_alpha(np.asarray(alpha, dtype=float))
+
+    def inference_alpha_chrom(self, alpha_c, alpha, src, tgt, P_src, P_end, dt):
+        """
+        Switch fractions alpha_c (n, R) of the regions over the intervals from the real cells src to tgt (n,): left as
+        they are where the level of the region does not change, else w x the new fraction + (1 - w) x the old one, w =
+        min((|change of level| / tol)^(1 / tol), 1) as for alpha (1 for a binary region: replaced). New fraction: mean
+        switch time under the chromatin network (_chrom_switch_fraction, proteins P_src / P_end (n, G_tot), interval
+        lengths dt (n,)) for its fitted binary regions, else the mean alpha (n, G_genes) of the genes of the region.
+        """
+        lv0, lv1 = self._region_levels(src), self._region_levels(tgt)
+        d = np.abs(lv1 - lv0)
+        ch = np.isfinite(d) & (d > 1e-12)
+        tol = max(float(self.alpha_threshold), EPS)
+        w = np.where(ch, np.minimum((np.where(ch, d, 0.0) / tol) ** (1 / tol), 1.0), 0.0)
+        out = np.array(alpha_c, dtype=float)
+        net = self.chrom_net
+        fitted = np.zeros(out.shape[1], dtype=bool)
+        if net is not None and self.chrom_regions is not None:
+            fitted[:len(net['fitted'])] = np.asarray(net['fitted'], dtype=bool)
+            fitted &= np.isin(np.arange(out.shape[1]), self._chrom_binary())
+        mean_a = self._region_gene_alpha(np.asarray(alpha, dtype=float))
+        dt = np.broadcast_to(np.asarray(dt, dtype=float), (len(out),))
+        for r in np.flatnonzero(ch.any(axis=0)):
+            rows = np.flatnonzero(ch[:, r])
+            new = mean_a[rows, r].copy()
+            if fitted[r]:
+                up = lv1[rows, r] > lv0[rows, r]
+                for opening in (True, False):
+                    sel = up == opening
+                    if sel.any():
+                        new[sel] = self._chrom_switch_fraction(r, P_src[rows[sel]], P_end[rows[sel]], dt[rows[sel]],
+                                                               opening)
+            out[rows, r] = (1.0 - w[rows, r]) * out[rows, r] + w[rows, r] * new
+        return out
+
+    def _chrom_klow(self, ks, samples, n, s1r, bridge):
+        """Lowest level (n, G_genes) of the genes in the units of the modes of the flows (kon x scale_proteins with the
+        bridges, kon / s1 on the modes without them), sample positions samples (n,) for per-sample levels."""
+        ns = self.n_stimuli
+        kb = sigmoid_amplitudes(ks)
+        k_low = kb[:, 0][None, ns:] if kb.ndim == 2 else kb[np.minimum(np.asarray(samples, dtype=int),
+                                                                       kb.shape[0] - 1), ns:, 0]
+        k_low = np.broadcast_to(k_low, (n, kb.shape[-2] - ns))
+        return k_low * self.scale_proteins if bridge else k_low / s1r
+
+    def _chrom_klow_kon(self, klow, s1r, bridge):
+        """Lowest levels in kon units from those in the units of the modes of the flows (_chrom_klow)."""
+        return klow / self.scale_proteins if bridge else klow * s1r
+
+    def _chrom_rows(self, src, tgt, ac, klow, mode0, mode1, c0, c1, rate0, rate1, s, bridge, d1b=None, d1p=None,
+                    d00=None, d01=None, x0=None, x1=None, P1=None):
+        """Rows of prot_chrom_override for the intervals from the real cells src to tgt (n,), switch fractions ac (n, R)
+        of the regions, the flows being those of the trajectories: modes mode0 / mode1 times c0 / c1 (growth g with the
+        bridges, compression c otherwise), protein rates rate0 / rate1 (rate1 None: no dilution, rate0 throughout),
+        d1b the rates without birth (dilution), d1p / d00 / d01 / x0 / x1 / P1 of the bridges; None when the chromatin
+        switches are off."""
+        if not self._chrom_interp_active():
+            return None
+        lay = self._chrom_layout()
+        p0, p1, gf0, gf1 = mode0 * c0, mode1 * c1, c0, c1
+        if rate1 is None:
+            rate1 = rate0
+            if not bridge:
+                d1p = rate0
+        elif not bridge:  # dilution: uncompressed levels, synthesis factors g = c rate / d1
+            gf0, gf1 = c0 * rate0 / d1b, c1 * rate1 / d1b
+            p0, p1, d1p = mode0 * gf0, mode1 * gf1, d1b
+        n = len(np.asarray(src))
+        out = dict(bridge=bool(bridge), ac=np.ascontiguousarray(ac, dtype=np.float64), c0=self._chrom_slots(src),
+                   c1=self._chrom_slots(tgt), reg=lay['reg'], dims=lay['dims'], gtab=lay['gtab'], p0=p0, p1=p1,
+                   klow=klow, klow_kon=self._chrom_klow_kon(klow, s, bridge),
+                   tr0=self._chrom_transit(src), tr1=self._chrom_transit(tgt), gf0=np.broadcast_to(gf0, p0.shape) if np.ndim(gf0) else np.full((n, 1), float(gf0)),
+                   gf1=np.broadcast_to(gf1, p1.shape) if np.ndim(gf1) else np.full((n, 1), float(gf1)),
+                   r0=rate0, r1=rate1, d1p=d1p, s=s)
+        if bridge:
+            out.update(d00=d00, d01=d00 if d01 is None else d01, x0=x0, x1=x1, P1=P1)
+        return out
+
+    def _basin_level_pair(self, ks, samples, src, tgt, kon0, kon1):
+        """Ungated basin levels (start, end) (n, G_genes) of intervals from the real cells src to tgt with effective
+        levels kon0 / kon1 (kon units): k_low + (kon - k_low) / gate (hard gates of the joint basins; a transition state
+        of u does not follow the gate: its level as it is); a side whose gate is closed takes the level of the other (its
+        basin unseen), both closed: the effective levels."""
+        ns = self.n_stimuli
+        k_low = self._chrom_klow(ks, samples, len(src), 1.0, False)
+        out = []
+        for real, kon in ((src, kon0), (tgt, kon1)):
+            real = np.asarray(real, dtype=int)
+            g = np.where((real >= 0)[:, None], self.cell_gates[np.maximum(real, 0), ns:], 1.0)
+            g = np.where(self._chrom_transit(real) > 0, 1.0, g)
+            out.append(np.where(g > 1e-6, k_low + (kon - k_low) / np.maximum(g, 1e-6), np.nan))
+        u0, u1 = out
+        u0, u1 = np.where(np.isnan(u0), u1, u0), np.where(np.isnan(u1), u0, u1)
+        return np.where(np.isnan(u0), kon0, u0), np.where(np.isnan(u1), kon1, u1)
+
+    def estimate_trajectories(self, y_prot, times, d1, N=100, kon_beta=None, s=None, birth=None):
         """
         Estimate protein trajectories when d1, theta, and alpha are known.
 
@@ -5431,11 +7072,6 @@ class NetworkModel:
             d1 / (d1 + b)), at their own time for the end states (_birth_at_own_time); None: no dilution.
         d1 : (G_genes,), or (T-1, G_genes) per interval (mean over the intervals of each pair of observed times),
             or (T-1, S, G_genes) per sample (kinetics per network condition, routed by samples_data).
-        lag_d0 : (T*N, G_tot) mRNA rates or None: also return the single lagged nodes of the mRNA memory of each state
-            along the same flow (_memory_nodes, one per class of targets; the state itself without previous interval),
-            (proteins, PathProt of these nodes) for _kon_read.
-        The forcing is kon (the modes): the alpha of an mRNA-level forcing of fit_network (_switch_d0) is brought back
-        to the switch of kon (kon_switch_fraction).
         """
         if kon_beta is None:
             kon_beta = self.kon_beta
@@ -5443,11 +7079,8 @@ class NetworkModel:
             s = self.scale_proteins
         ns = self.n_stimuli
         prot_modified = y_prot.copy()
-        G_tot = y_prot.shape[1]
-        mem = None if lag_d0 is None else PathProt.zeros(len(y_prot), self._mem_node_count(G_tot, 1), G_tot)
         birth_end = self._birth_at_own_time(birth)   # end states: birth at their own time
         sd = getattr(self, 'samples_data', None)
-        d0_sw = self._switch_d0(sd, birth_end) if sd is not None and len(sd) == len(y_prot) else None
 
         # Intervals between consecutive observed times of each trajectory (in time order)
         valid = self._valid() if len(self._valid()) == len(y_prot) else np.ones(len(y_prot), dtype=bool)
@@ -5464,8 +7097,6 @@ class NetworkModel:
 
             P0 = np.ascontiguousarray(prot_modified[rows_prev, ns:], dtype=np.float64)
             alpha_ab = np.ascontiguousarray(self.alpha[a][slots], dtype=np.float64)
-            if d0_sw is not None:  # kon forcing: switch of kon, before that of the mRNA-level forcing
-                alpha_ab = kon_switch_fraction(alpha_ab, d0_sw[rows_next], float(delta_t))
             # Dilution at the birth rate of the start state before alpha, of the end state after:
             # rate d1 + b, mode targets compressed by c = g d1 / (d1 + b) (g: synthesis factor, _growth)
             rate, c = np.asarray(d1, dtype=np.float64), 1.0
@@ -5487,24 +7118,15 @@ class NetworkModel:
             else:
                 prot_modified[rows_next, ns:] = find_next_prot(
                     rate, P0, kb_prev, kb_next, kb_prev, kb_next, alpha_ab, s, float(delta_t))
-            if mem is not None:  # single lagged nodes of the mRNA memory, along the same flow
-                frac, w = self._memory_nodes(np.asarray(lag_d0)[rows_next], delta_t, n_nodes=1)
-                for q in range(frac.shape[1]):
-                    mem.nodes[rows_next, q, :ns] = prot_modified[rows_next, :ns]
-                    mem.nodes[rows_next, q, ns:] = prot_along(rate, P0, kb_prev * c, kb_next * c_n, alpha_ab, s,
-                                                              delta_t, delta_t * frac[:, q:q + 1], d1_end=rate_n,
-                                                              alpha_b=alpha_b)
-                mem.weights[rows_next] = w
             for k in range(a + 1, b):  # timepoints missed inside the interval: along the same flow
                 prot_modified[N * k + slots, ns:] = prot_along(
                     rate, P0, kb_prev * c, kb_next * c_n, alpha_ab, s, delta_t, times[k] - times[a], d1_end=rate_n,
                     alpha_b=alpha_b)
 
         if not valid.all():
-            fill_virtual([prot_modified] + ([] if mem is None else [mem.nodes, mem.weights]), valid, len(times),
-                         inside=False)
+            fill_virtual([prot_modified], valid, len(times), inside=False)
 
-        return prot_modified if mem is None else (prot_modified, mem)
+        return prot_modified
     
 
     def _kon_ref_per_sample(self, y_prot, ks, inter, basal, samples_id=None, samples_data=None, sigma_spec=None):
@@ -5548,88 +7170,12 @@ class NetworkModel:
             out[:, self.n_stimuli:] += np.broadcast_to(np.asarray(birth, dtype=float), (len(rows),))[:, None]
         return out
 
-    def _switch_d0(self, samples, birth=None):
-        """mRNA rates (n, G_genes) of the delay of the switch of the forcing (inference_alpha) with
-        targets_accounting_late_mrna when the forcing is the mRNA level (adaptive shrinkage of the observed mRNA:
-        inference_mrnas_direct without mrna_bridge); None when it is kon (bridges, modes), which switches when the
-        network commits, the mRNA delay being in its dynamics (bridge d0, d1_eff). birth (n,): mrna_dilution."""
-        if not (self.targets_accounting_late_mrna and self.inference_mrnas_direct and not self.mrna_bridge):
-            return None
-        return np.ascontiguousarray(self._mrna_d0(samples, birth)[:, self.n_stimuli:])
-
-    def _memory_filter(self):
-        """Modes of the free-running fit read on the mRNA filter: with explicit mRNA without
-        targets_accounting_late_mrna, where an instantaneous reading would contradict the simulated mRNA."""
-        return bool(self.simulation_mrnas_direct and not self.targets_accounting_late_mrna)
-
-    def _mem_node_count(self, G, n_nodes=None):
-        """Number of nodes of the mRNA memory (_memory_nodes): late_mrna_nodes (or n_nodes) if >= 2, else the number
-        of classes of the single lagged nodes."""
-        Q = int(self.late_mrna_nodes if n_nodes is None else n_nodes)
-        return Q if Q >= 2 else max(1, min(int(self.late_mrna_classes), G - self.n_stimuli))
-
-    def _lag_classes(self, d0, delta_t):
-        """Single lagged nodes of the mRNA memory per class of targets (late_mrna_classes classes of equal sizes by
-        d0, rates d0 (n, G)): lag (n, K) hours of each class, mean over its genes of (1 - exp(-d0 delta_t)) / d0, the
-        mean of the memory kernel truncated at the start of the interval (its mass before on the start state), and
-        one-hot weights (n, K, G) of the class of each gene (stimuli in the first one)."""
-        ns = self.n_stimuli
-        d0 = np.maximum(np.asarray(d0, dtype=float), 1e-12)
-        n, G = d0.shape
-        K = self._mem_node_count(G, 1)
-        lag_g = -np.expm1(-d0 * float(delta_t)) / d0
-        order = np.argsort(d0[:, ns:], axis=1, kind='stable')
-        w = np.zeros((n, K, G))
-        w[:, 0, :ns] = 1.0
-        rows = np.arange(n)[:, None]
-        for k, part in enumerate(np.array_split(np.arange(G - ns), K)):
-            w[rows, k, ns + order[:, part]] = 1.0
-        lag = (w[..., ns:] * lag_g[:, None, ns:]).sum(axis=2) / np.maximum(w[..., ns:].sum(axis=2), 1.0)
-        return lag, w
-
-    def _memory_nodes(self, d0, delta_t, n_nodes=None):
-        """Nodes of the mRNA memory of the intervals of length delta_t ending at rows with rates d0 (n, G): time
-        fractions (n, Q) of the late_mrna_nodes nodes over the last H = min(delta_t, 5 / min d0) hours, and weights
-        (n, Q + 1, G) of the end state (column 0) and of the nodes, trapezoidal rule of d0 exp(-d0 h), the mass before
-        the window on the earliest node (sum 1 per gene). late_mrna_nodes = 1: the single lagged node of the class of
-        each target (_lag_classes), of weight 1 for its genes. n_nodes: number of nodes instead of late_mrna_nodes."""
-        Q = int(self.late_mrna_nodes if n_nodes is None else n_nodes)
-        d0 = np.maximum(np.asarray(d0, dtype=float), 1e-12)
-        if Q == 1:
-            lag, w_cls = self._lag_classes(d0, delta_t)
-            w = np.zeros((len(d0), w_cls.shape[1] + 1, d0.shape[1]))
-            w[:, 1:] = w_cls
-            return 1.0 - lag / float(delta_t), w
-        H = np.minimum(float(delta_t), 5.0 / d0[:, self.n_stimuli:].min(axis=1))    # (n,)
-        h = H[:, None] * np.arange(Q + 1)[None, :] / Q                              # (n, Q + 1), h_0 = 0 = end
-        dh = (H / Q)[:, None, None]
-        w = d0[:, None, :] * np.exp(-d0[:, None, :] * h[:, :, None]) * dh           # (n, Q + 1, G)
-        w[:, 0] *= 0.5
-        w[:, -1] *= 0.5
-        w[:, -1] += np.exp(-d0 * H[:, None])
-        w /= w.sum(axis=1, keepdims=True)
-        return 1.0 - h[:, 1:] / float(delta_t), w
-
-    def _memory_ot_kw(self, s_idx, delta_t, birth=None):
-        """Nodes and weights of the mRNA memory (targets_accounting_late_mrna) of an interval of the trajectory OT
-        (my_otdistance). The OT evaluates sigma for every pair of states: always the single lagged nodes of the classes
-        of targets (late_mrna_nodes = 1), the average on the memory being kept for the network fit, the stopping error,
-        the basin updates and the score of the model learning. birth (targets): their mean birth rate with
-        mrna_dilution (nodes shared by all the pairs)."""
-        b_mean = None if birth is None or len(birth) == 0 else np.array([float(np.mean(birth))])
-        kw, d0 = {}, self._mrna_d0(np.array([s_idx]), b_mean)
-        if self.targets_accounting_late_mrna:
-            frac, w = self._memory_nodes(d0, delta_t, n_nodes=1)
-            kw.update(mem_frac=np.ascontiguousarray(frac[0]), mem_w=np.ascontiguousarray(w[0][:, self.n_stimuli:]))
-        return kw
-
     def _fm_error(self, path, y_prot, kon_beta, ks, inter, basal, samples_id=None, samples_data=None, real=None):
         """Flow-matching error of the rows, as the flow-matching term of the network fit: sum over the end state
         (weight path.weights[:, 0]) and the nodes (weights path.weights[:, q + 1]) of the network cost of the OT between
-        sigma at their states and the sigmoid target of the kon in force there, gene weights of the OT, mean over the
-        rows. With the likelihood (_ot_lik), the counts of the real cell of each row (real) at the end state and the
-        level of the kon in force at the nodes (onehot_levels, same units); ordinal cost on soft targets, the expected
-        warped targets at the end state."""
+        sigma at their states and the sigmoid target of the kon in force there (multiome: the target of sigma, the cost
+        weighted by the gate in force there), gene weights of the OT, mean over the rows; ordinal cost on soft targets,
+        the expected warped targets at the end state."""
         ns = self.n_stimuli
         sd = self.samples_data if samples_data is None else samples_data
         sid = np.sort(np.unique(sd)) if samples_id is None else np.asarray(samples_id)
@@ -5638,77 +7184,68 @@ class NetworkModel:
         mid = self._central_modes(ks, len(sid))
         w_g = np.broadcast_to(gw[..., ns:], (len(y_prot), gw.shape[-1] - ns))
         w_g = w_g / np.maximum(w_g.sum(axis=1, keepdims=True), EPS)
-        terms = [(path.weights[:, 0], y_prot, kon_beta)] + [(path.weights[:, q + 1], path.nodes[:, q], path.kon[:, q])
-                                                           for q in range(path.nodes.shape[1])]
+        terms = [(path.weights[:, 0], y_prot, kon_beta, None)] + [
+            (path.weights[:, q + 1], path.nodes[:, q], path.kon[:, q], None if path.gate is None else path.gate[:, q])
+            for q in range(path.nodes.shape[1])]
+        gates = self._gates_of(real)  # end state: gate of the cell; nodes: gates in force there
         total = np.zeros(len(y_prot))
         code = cost_code(self._ot_metric())
-        for q, (w, Y, kon) in enumerate(terms):
+        for q, (w, Y, kon, gate_q) in enumerate(terms):
             rows = np.flatnonzero(np.max(w, axis=1) > 0) if w.ndim == 2 else np.flatnonzero(w > 0)
             if not len(rows):
                 continue
             sig = sigmoid_target(self._kon_ref_per_sample(Y[rows], ks, inter, basal, samples_id=sid,
                                                           samples_data=sd[rows]), kb[rows if len(kb) > 1 else [0], ..., 0],
                                  kb[rows if len(kb) > 1 else [0], ..., 1])
+            # multiome: gate in force at the node, or of the cell at the end state (weight, targets of sigma)
+            gr = gate_q[rows] if gate_q is not None else (None if gates is None else gates[rows])
             tau = sigmoid_target(np.asarray(kon)[rows], kb[rows if len(kb) > 1 else [0], ..., 0],
                                  kb[rows if len(kb) > 1 else [0], ..., 1])
             r_q = np.full(len(rows), -1) if q or real is None else np.asarray(real, dtype=int)[rows]
-            if self._ot_lik():
-                ce = lik_cost_any(sig[:, ns:], *self._lik_rows(tau[:, ns:], r_q, pos[rows], ks), code,
-                                  mid[pos[rows], ns:])
-            elif q == 0 and real is not None and self._ordinal_soft():
+            if q == 0 and real is not None and self._ordinal_soft():
                 u1, u2 = self._warped_targets(np.asarray(kon)[rows], r_q, pos[rows], ks)
                 ce = ordinal_cost_w(np.ascontiguousarray(sig[:, ns:]).ravel(), np.ascontiguousarray(u1[:, ns:]).ravel(),
                                     np.ascontiguousarray(u2[:, ns:]).ravel(),
                                     np.ascontiguousarray(mid[pos[rows], ns:]).ravel()).reshape(len(rows), -1)
+                ce = ce if gr is None else ce * gr[:, ns:]
             else:
-                ce = cost_any(sig[:, ns:], tau[:, ns:], code, mid[pos[rows], ns:])
+                ce = cost_any(sig[:, ns:], tau[:, ns:], code, mid[pos[rows], ns:],
+                              gate=None if gr is None else gr[:, ns:])
             ww = w[rows] if w.ndim == 1 else w[rows][:, ns:]
             ww = ww[:, None] if ww.ndim == 1 else ww
             total[rows] += np.sum(ww * ce * w_g[rows], axis=1)
         return float(total.mean())
 
     def _count_errors_per_sample(self, y_prot, kon_beta, ks, inter, basal,
-                                  samples_id=None, samples_data=None, mem=None, fm=None, dist=None, real=None):
+                                  samples_id=None, samples_data=None, fm=None, dist=None, real=None):
         """
         Weighted-average count_errors respecting per-sample basal.
         When basal is 1-D, delegates to count_errors directly.
 
         samples_data : per-cell sample assignment; defaults to self.samples_data.
-        mem : PathProt of the rows (targets_accounting_late_mrna): sigma averaged on the mRNA memory of each target.
         fm : (PathProt of the rows, weight_fm) (flow matching): (1 - weight_fm) times the end-state error + weight_fm
             times the flow-matching error (_fm_error), as the objective of the network fit.
         dist : distribution targets of the rows (_distribution_targets) or None: the distribution term of the network
             fit is added to the end-state error, per cell, with the gene weights of the cross-entropy.
-        real : real cell of each row (-1: none); with the likelihood in the OT (_ot_lik) or the ordinal cost on soft
-            targets (_ordinal_soft), the end-state error is _state_error.
+        real : real cell of each row (-1: none); with the ordinal cost on soft targets (_ordinal_soft), the end-state
+            error is _state_error.
         """
         if fm is not None and fm[1] > 0:
-            end = self._count_errors_per_sample(y_prot, kon_beta, ks, inter, basal, samples_id, samples_data, mem,
+            end = self._count_errors_per_sample(y_prot, kon_beta, ks, inter, basal, samples_id, samples_data,
                                                 dist=dist, real=real)
             return (1 - fm[1]) * end + fm[1] * self._fm_error(fm[0], y_prot, kon_beta, ks, inter, basal, samples_id,
                                                                 samples_data, real=real)
         if dist is not None:
-            end = self._count_errors_per_sample(y_prot, kon_beta, ks, inter, basal, samples_id, samples_data, mem,
+            end = self._count_errors_per_sample(y_prot, kon_beta, ks, inter, basal, samples_id, samples_data,
                                                 real=real)
-            return end + self._distribution_error(y_prot, mem, ks, inter, basal, samples_id, samples_data, dist)
-        if real is not None and (self._ot_lik() or self._ordinal_soft()):
-            return self._state_error(y_prot, kon_beta, ks, inter, basal, samples_id, samples_data, mem, real)
-        if mem is not None:
-            ns = self.n_stimuli
-            sd = self.samples_data if samples_data is None else samples_data
-            sid = np.sort(np.unique(sd)) if samples_id is None else np.asarray(samples_id)
-            sig = self._sigma_bar(y_prot, mem, ks, inter, basal, sid, sd)
-            kb, pos = sigmoid_amplitudes(ks), np.searchsorted(sid, sd)
-            kb, gw = kb[pos] if np.ndim(ks) == 3 else kb[None], self._error_gene_weights(ks, sid)[pos]
-            tau = sigmoid_target(kon_beta, kb[..., 0], kb[..., 1])
-            ce = cost_any(sig[:, ns:], tau[:, ns:], cost_code(self._ot_metric()),
-                          self._central_modes(ks, len(sid))[pos, ns:])
-            w = np.broadcast_to(gw[..., ns:], ce.shape)
-            return float(np.sum(ce * w / np.maximum(w.sum(axis=1, keepdims=True), EPS)) / max(len(sig), 1))
+            return end + self._distribution_error(y_prot, ks, inter, basal, samples_id, samples_data, dist)
+        if real is not None and self._ordinal_soft():
+            return self._state_error(y_prot, kon_beta, ks, inter, basal, samples_id, samples_data, real)
+        gates = self._gates_of(real)  # multiome: weights of the targets of sigma
         if basal.ndim < 2 and ks.ndim < 3 and inter.ndim < 3:
             return count_errors(y_prot, kon_beta, ks, basal, inter, n_stimuli=self.n_stimuli, spec=self._spec_grn(),
                                 mode=cost_code(self._ot_metric()), mid=self._central_modes(ks, 1)[0, self.n_stimuli:],
-                                w=self._error_gene_weights(ks, [0])[0, self.n_stimuli:])
+                                w=self._error_gene_weights(ks, [0])[0, self.n_stimuli:], gates=gates)
         if samples_data is None:
             samples_data = self.samples_data
         if samples_id is None:
@@ -5725,10 +7262,18 @@ class NetworkModel:
             err_s = count_errors(y_prot[mask], kon_beta[mask],
                                  ks_of(ks, s_idx), basal_s, inter_of(inter, s_idx),
                                  n_stimuli=self.n_stimuli, spec=self._spec_grn(),
-                                 mode=cost_code(self._ot_metric()), mid=mid[s_idx], w=gw[s_idx])
+                                 mode=cost_code(self._ot_metric()), mid=mid[s_idx], w=gw[s_idx],
+                                 gates=None if gates is None else gates[mask])
             total_err += err_s * n_s
             total_cells += n_s
         return total_err / total_cells if total_cells > 0 else 0.0
+
+    def _unitary_reference(self, mode):
+        """True when the reference proteins of the refine SDE of mode are the unitary ones (modes, literature d1_eff):
+        without observed proteins, the ODE, and the protein-only PDMP on proteins built on the mRNA bridges
+        (inference_mrnas_direct)."""
+        observed = self.proteins_observed or self.observed_prot is not None
+        return not observed and (mode == 'ode' or (mode == 'sde1' and bool(self.inference_mrnas_direct)))
 
     def refine_network_degradations(self, verb=True, stimulus_schedule=None, test=False):
         """
@@ -5742,22 +7287,22 @@ class NetworkModel:
         with explicit mRNA) of the rates of fit_network (start and rappel), with the birth rates of the states (protein
         dilution) and the branching. The trajectories and kon_theta of fit_network are kept (never replaced).
         Reference proteins (starts of the windows, and proximity term sde_protein_weight at the end of each window):
-        without observed proteins, the unitary proteins (modes, literature d1_eff) for the ODE, and for the
-        protein-only PDMP with proteins reconstructed with the mRNA (inference_mrnas_direct or mrna_bridge); else the
-        proteins of fit_network (or the rescaled observed proteins, proteins_observed), whose network is then that of
-        fit_network.
-        Starting network: that of fit_network (rows of the regulators rescaled with the proteins), refitted (final = 1)
-        on the reference proteins with sde_refit_network or refine_theta_with_sde = False, on its support only (the zeros
-        of fit_network kept, no pruning).
+        without observed proteins, the unitary proteins (modes, literature d1_eff; _unitary_reference) for the ODE, and
+        for the protein-only PDMP with proteins built on the mRNA bridges (inference_mrnas_direct); else the proteins of
+        fit_network (or the observed proteins rescaled in fit_network, proteins_observed). The unitary proteins are also
+        those of the simulations and of the proliferation MLP (prot_ref).
+        Starting network: that of fit_network, refitted (final = 1) on the reference proteins (with the chromatin
+        network, multiome) on its support only (the zeros of fit_network kept, no pruning): always on the unitary
+        proteins of the mRNA bridges, else with sde_refit_network or refine_theta_with_sde = False.
         - refine_theta_with_sde = True: that network refined in the free-running fit (support and signs kept, relative
           L2 anchor sde_lambda_theta).
         - refine_theta_with_sde = False: that network fixed.
         With network conditions and degradation_rates_per_condition, one fit per condition (stored per sample).
         d1_eff kept in d1_eff_t.
 
-        When ``test=True``, only runs the trajectory estimation step and recomputes
-        ``kon_theta`` using the current (pre-loaded simul) network. No inference
-        or parameter update is performed.
+        When ``test=True``, only rebuilds the test trajectories as the training reference proteins (the unitary ones
+        when the refine used them) and recomputes ``kon_theta`` with the current (pre-loaded simul) network. No
+        inference or parameter update is performed.
         """
         seed_everything(self.seed)
 
@@ -5788,44 +7333,25 @@ class NetworkModel:
         # Rate of the protein-only model on the modes: d1_eff (mean delay 1/d0 + 1/d1 of the mRNA-protein chain)
         d1_unit = d1_lit * r_lit / (1 + r_lit)
 
+        # Simulation model: ODE, protein-only PDMP, explicit mRNA
+        mode = 'sde2' if mrna_sim else ('sde1' if stoch else 'ode')
+        unitary = self._unitary_reference(mode)
         if test:
-            # In test mode: estimate protein trajectories along pre-inferred OT couplings
-            # and recompute kon_theta using the simul network. No inference is run.
-            # Trajectories on the modes, as those of the simulation network: literature d1_eff (deterministic),
-            # d1 of the simulations (stochastic), transferred from the training intervals (train_times) to the test
-            # ones as in the simulations (_transfer_weights)
-            lag_d0 = self._mrna_d0(self.samples_data, self._state_birth()) if self.targets_accounting_late_mrna else None
-            if stoch or self.inference_mrnas_direct:
-                d1_test = d1_unit
-                if stoch and self.d_t is not None:
-                    d1_sim = np.asarray(self.d_t)[:, 1]
-                    train_times = getattr(self, 'train_times', None)
-                    if train_times is None:
-                        if len(d1_sim) != len(times) - 1:
-                            raise ValueError("refine_network_degradations(test=True): train_times needed to transfer "
-                                             "the d1 of the simulations to the test intervals")
-                        d1_test = d1_sim
-                    else:
-                        d1_test = np.tensordot(self._transfer_weights(np.sort(np.unique(train_times)), times),
-                                               d1_sim, axes=1)  # (T-1, [S,] G)
-                out = self.estimate_trajectories(
-                    self.prot, times, d1_test[..., ns:], N=N_tot, kon_beta=self.kon_beta, s=self.scale_proteins,
-                    birth=self._state_birth(), lag_d0=lag_d0)
-                self.prot, mem = (out, None) if lag_d0 is None else out
-            elif lag_d0 is not None:  # trajectories kept, read at the lagged nodes along the flows on the modes
-                mem = self.estimate_trajectories(self.prot, times, d1_unit[ns:], N=N_tot, kon_beta=self.kon_beta,
-                                                 s=self.scale_proteins, birth=self._state_birth(), lag_d0=lag_d0)[1]
-            else:
-                mem = None
-            # kon read on the mRNA: single lagged node of the class of each target (as fit_network)
+            # Test trajectories along the couplings of infer_test, as the training reference proteins: the unitary ones
+            # (modes, literature d1_eff) when the refine used them; kon_theta of the simulation network. No inference
+            if unitary:
+                self.prot = self.estimate_trajectories(
+                    self.prot, times, d1_unit[ns:], N=N_tot, kon_beta=self.kon_beta, s=self.scale_proteins,
+                    birth=self._state_birth())
+            # kon of the simulation network at the trajectory states
             kon_vector = self.kon_beta.copy()
-            kon_vector[:, ns:] = self._kon_read(self.prot, mem, ks, inter, basal, np.sort(np.unique(self.samples_data)),
+            kon_vector[:, ns:] = self._kon_read(self.prot, ks, inter, basal, np.sort(np.unique(self.samples_data)),
                                                 self.samples_data)[:, ns:]
             self.kon_theta = kon_vector
             return
 
         samples_id = np.sort(np.unique(self.samples_data))
-        self.prot_factor = None  # proteins of fit_network in the units of the refined network (rescaled below)
+        self.prot_ref = None     # unitary reference proteins (set below)
         # Observed states (virtual ones: timepoints a sample misses) for the fits and errors
         valid = self._valid()
         # Birth rate of each state for the dilution, as in the simulations (MLP birth head or the same rates)
@@ -5838,46 +7364,34 @@ class NetworkModel:
             inter = np.repeat(nets.mean(axis=0)[None], inter.shape[0], axis=0)
             if verb:
                 print("[refine_network_degradations] One shared refinement from the mean network of the conditions")
-        # Simulation model and its literature rates: ODE and protein-only PDMP at d1_eff (eps = d1_eff / d0 =
+        # Literature rates of the simulation model: ODE and protein-only PDMP at d1_eff (eps = d1_eff / d0 =
         # 1 / (1 + r)), explicit mRNA at d1 (eps = d1 / d0 = 1 / r)
-        mode = 'sde2' if mrna_sim else ('sde1' if stoch else 'ode')
         d1_start = d1_lit if mode == 'sde2' else d1_unit
         eps_start = 1.0 / r_lit if mode == 'sde2' else 1.0 / (1 + r_lit)
         # Start and rappel: the rates of fit_network (learned with refine_in_loop, else the literature)
-        # Unitary proteins (modes, literature d1_eff) without observed proteins for the ODE, and for the protein-only
-        # PDMP when fit_network reconstructed them with the mRNA with sde_unitary_for_protonly (else these proteins
-        # rescaled to the protein-only model, and the network of fit_network); else the proteins and network of
-        # fit_network
-        observed = self.proteins_observed or self.observed_prot is not None
-        mrna_prot = mode == 'sde1' and not observed and bool(self.inference_mrnas_direct or self.mrna_bridge)
-        unitary = not observed and (mode == 'ode' or (mrna_prot and self.sde_unitary_for_protonly))
         if verb:
             print(f"[refine_network_degradations] reference proteins of the {mode} fit: "
                   + ('unitary (modes)' if unitary else 'those of fit_network'
                      + (' (observed, rescaled)' if self.proteins_observed or self.observed_prot is not None else '')))
-        # Network refitted (final = 1) on these proteins with sde_refit_network, or when it stays fixed in the fit
-        refit = bool(self.sde_refit_network or not self.refine_theta_with_sde)
+        # Network refitted (final = 1) on these proteins: always on the unitary proteins of the mRNA bridges (the
+        # network of fit_network read other proteins), else with sde_refit_network or when it stays fixed in the fit
+        refit = bool(self.sde_refit_network or not self.refine_theta_with_sde
+                     or (unitary and self.inference_mrnas_direct))
         if unitary and refit:
             y_prot, basal, inter = self._refine_trajectories_network(
                 self.kon_beta, d1_unit[ns:], times, N_tot, ks, valid, samples_id, verb=verb)
         elif unitary:  # network of fit_network
             y_prot = self.estimate_trajectories(self.prot, times, d1_unit[ns:], N=N_tot, kon_beta=self.kon_beta,
                                                 s=self.scale_proteins, birth=self._state_birth())
-        elif mrna_prot:
-            # Proteins reconstructed with the mRNA, to the scale of the protein-only model; the network of fit_network
-            # in the same units (rows of the regulators x their factor), refitted on them with refit
-            y_prot, fac = self._rescale_trajectory_proteins(self.prot, times, valid, samples_id, verb=verb)
-            inter = np.asarray(inter, dtype=float) * fac[:, None]
-            self.prot_factor = fac  # the simulations and the proliferation MLP in these units
-            if refit:
-                y_prot, basal, inter = self._refine_trajectories_network(
-                    self.kon_beta, None, times, N_tot, ks, valid, samples_id, verb=verb, y_prot_given=y_prot,
-                    inter_given=inter)
         else:
             y_prot = self.prot  # proteins and network of fit_network
-        # These proteins only start the windows of the fit: self.prot and self.kon_theta stay those of fit_network
-        # Proliferation MLP first (on the trajectories of fit_network, in the units of the network of the simulations):
-        # dilution and branching of the fit
+        # Unitary proteins: those of the simulations (starts, nearest states) and of the proliferation MLP, as the fit
+        if unitary:
+            self.prot_ref = np.array(y_prot, dtype=float)
+        # Multiome: chromatin network in the units of these proteins, refitted on them with the GRN (refit)
+        self._refit_chromatin(y_prot, valid, times, N_tot, refit, verb=verb)
+        # self.prot and self.kon_theta stay those of fit_network
+        # Proliferation MLP first (on the reference proteins of the fit, _sim_prot): dilution and branching of the fit
         self._train_proliferation_mlp(verb=verb)
         basal, inter, d1_c, eps_c, scale_c, cond = self._fit_free_running(
             y_prot, basal, inter, mode, d1_start, eps_start, valid, times, N_tot, ks, k1, samples_id, b_states,
@@ -5923,6 +7437,121 @@ class NetworkModel:
         eq = d0_t == d1_t
         d0_t[eq] = d1_t[eq] + 1e-6
 
+    def _sde_chrom(self, in_loop=False, mode=None):
+        """Multiome inputs of the free-running fit (fit_free_running chrom): the chromatin network (regions of the
+        network: fitted binary ones; weight sde_chrom_weight, in the loop that of the chromatin term of the OT,
+        _chrom_ramp x weight_chromatin_cost; theta and basal learned with refine_theta_with_sde, not in the loop), and
+        per real cell its open probabilities (N, R) and the likelihoods (N, R, 2) of its data closed / open (1 for the
+        regions out of the network): its fragments with explicit mRNA (mode 'sde2': the simulated mRNA is compared
+        with the data), the joint readout of the mixture otherwise (chrom_rna_readout; the protein-only models compare
+        gated modes, without any lag of the mRNA). None without a chromatin network; in_loop (refine_in_loop): before the chromatin
+        network (or with its initial one), the chromatin of the starts held along the windows (no region in the network:
+        gates only, no chromatin term), None without regions."""
+        net, cr = getattr(self, 'chrom_net', None), self.chrom_regions
+        if cr is None or not self.joint_states:
+            return None
+        if net is None or not np.any(net.get('fitted', False)) or net.get('initial'):
+            if not in_loop:
+                return None
+            R0 = len(cr['levels'])
+            net = dict(inter_c=np.zeros((self.d.shape[1], R0)), basal_c=np.zeros(R0), kbar=np.ones(R0),
+                       fitted=np.zeros(R0, bool))
+        ns, G = self.n_stimuli, self.d.shape[1]
+        R = len(cr['levels'])
+        fit = np.zeros(R, bool)
+        fit[self._chrom_binary()] = True
+        fit &= np.asarray(net['fitted'], dtype=bool)
+        from ..multiome.mixture import gate_matrix
+        W, g0 = gate_matrix(cr, G, ns)
+        rd = None if mode == 'sde2' else self._chrom_readout()
+        if rd is not None:  # protein-only models: the data of the regions read by the joint mixture
+            L0, L1 = rd[0], rd[1]
+        else:
+            L0, L1 = self._fragment_likelihoods()
+        L = np.stack([np.where(fit[None, :], L0, 1.0), np.where(fit[None, :], L1, 1.0)], axis=-1)
+        chrom = dict(w=W, g0=g0, theta=np.nan_to_num(np.asarray(net['inter_c'], dtype=float)),
+                     basal=np.nan_to_num(np.asarray(net['basal_c'], dtype=float)),
+                     kbar=np.asarray(net['kbar'], dtype=float), spec=net.get('spec_c'), fit=fit,
+                     own=self._region_own(),  # genes of each region: self-regulations held (anchor)
+                     flat=np.asarray(net.get('flat', np.zeros(R, bool)), dtype=bool), learn_theta=not in_loop,
+                     # in the loop: speeds rappelled to the fixed centre of the speed prior (no drift from update to
+                     # update through the prior centres), weight of the chromatin term of the OT and errors
+                     kbar_ref=None if not in_loop else self._chrom_kbar_ref(R),
+                     weight=float(getattr(self, '_chrom_ramp', 1.0)) * float(self.weight_chromatin_cost) if in_loop
+                     else float(self.sde_chrom_weight))
+        return chrom, (np.asarray(cr['post_c'][:, :, 1], dtype=float), L)
+
+    def _store_sde_chrom(self, res, verb=True, tag='refine_network_degradations'):
+        """Chromatin network of the free-running fit: regulators and basals in chrom_net, speeds per interval
+        chrom_kbar_t (T - 1, R) (chrom_net kbar: their geometric mean), scales of Z_c chrom_scale_t (T - 1, R)."""
+        net = {k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v) for k, v in self.chrom_net.items()}
+        fit = np.isfinite(res['kbar'][0])
+        net['inter_c'] = np.where(fit[None, :], res['theta'], net['inter_c'])
+        net['basal_c'] = np.where(fit, res['basal'], net['basal_c'])
+        net['kbar'] = np.where(fit, np.exp(np.nanmean(np.log(res['kbar']), axis=0)), net['kbar'])
+        self.chrom_net = net
+        self.chrom_kbar_t = np.where(fit[None, :], res['kbar'], np.asarray(net['kbar'], dtype=float)[None, :])
+        self.chrom_scale_t = res['scale']
+        if verb:
+            print(f"[{tag}] chromatin network of the free-running fit (factor of its term {res['factor']:.3g}): kbar "
+                  + np.array2string(self.chrom_kbar_t[:, fit], precision=3).replace('\n', '') + ", regulators "
+                  + '; '.join(','.join(f"{j}:{net['inter_c'][j, r]:.1f}" for j in np.flatnonzero(net['inter_c'][:, r]))
+                              or '-' for r in np.flatnonzero(fit)))
+
+    def _trajectory_chrom_pairs(self, y_prot, valid, times, N_tot, Q=4):
+        """Intervals of the trajectories for the chromatin fits (as the pairs of the plans, _chrom_pairs): each slot from
+        its real cell at t to its real cell at the next time, both observed, proteins y_prot at Q + 1 nodes linear
+        between its two states (stimuli of the interval at every node), each pair weighted by 1 / the number of
+        trajectories reaching its target cell. None without such pairs."""
+        ri = getattr(self, 'traj_real_idx', None)
+        if ri is None or len(ri) != len(y_prot):
+            return None
+        ns, T = self.n_stimuli, len(times)
+        ri = np.asarray(ri, dtype=int).reshape(T, N_tot)
+        V = np.asarray(valid, dtype=bool).reshape(T, N_tot)
+        P = np.asarray(y_prot, dtype=float).reshape(T, N_tot, -1)
+        a = np.linspace(0.0, 1.0, Q + 1)[None, :, None]
+        nodes, dt, src, tgt = [], [], [], []
+        for t in range(T - 1):
+            ok = (ri[t] >= 0) & (ri[t + 1] >= 0) & V[t] & V[t + 1]
+            if not ok.any():
+                continue
+            P0, P1 = P[t, ok].copy(), P[t + 1, ok]
+            P0[:, :ns] = P1[:, :ns]  # stimuli in force over the interval
+            nodes.append((1 - a) * P0[:, None, :] + a * P1[:, None, :])
+            dt.append(np.full(int(ok.sum()), times[t + 1] - times[t]))
+            src.append(ri[t, ok]), tgt.append(ri[t + 1, ok])
+        if not nodes:
+            return None
+        tgt = np.concatenate(tgt)
+        _, inv, cnt = np.unique(tgt, return_inverse=True, return_counts=True)
+        return dict(nodes=np.concatenate(nodes), dt=np.concatenate(dt), src=np.concatenate(src), tgt=tgt,
+                    w=1.0 / cnt[inv])
+
+    def _refit_chromatin(self, y_prot, valid, times, N_tot, refit, verb=True):
+        """Multiome: chromatin network of the refinement, with refit refitted on the intervals of the trajectories of its
+        reference proteins y_prot
+        (_trajectory_chrom_pairs; multiome.chromatin_fit.refit_chromatin_network: support kept, ridge
+        chrom_network_ridge, speeds under a prior centred on those of the loop)."""
+        net, cr = getattr(self, 'chrom_net', None), self.chrom_regions
+        if net is None or cr is None or not np.any(net.get('fitted', False)):
+            return
+        net = {k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v) for k, v in net.items()}
+        if refit:
+            iv = self._trajectory_chrom_pairs(y_prot, valid, times, N_tot)
+            if iv is not None:
+                from ..multiome.chromatin_fit import refit_chromatin_network
+                if self.chrom_stationary_start:
+                    iv = dict(zip(('nodes', 'dt', 'src', 'tgt', 'w'), self._chrom_stationary_rows(
+                        iv['nodes'], iv['dt'], iv['src'], iv['tgt'], iv['w'], self._real_t)))
+                net = refit_chromatin_network(net, iv['nodes'], iv['dt'], iv['src'], iv['tgt'], iv['w'],
+                                              cr['post_c'][:, :, 1], cr['Ym'], cr['capture'], self._chrom_members(),
+                                              network_ridge=self.chrom_network_ridge,
+                                              refine_max_bound=float(self.refine_max_bound), verb=verb,
+                                              readout=self._chrom_readout(), fix_speed=not self.chrom_kbar_fit,
+                                              own=self._region_own())
+        self.chrom_net = net
+
     def _literature_rates(self, mode):
         """Literature (d1, eps = d1 / d0) of the model of mode, rappel targets of refine_in_loop: d1_eff and
         1 / (1 + r) for the ODE and the protein-only PDMP, d1 and 1 / r with explicit mRNA (r = d0 / d1)."""
@@ -5933,7 +7562,8 @@ class NetworkModel:
         return d[1] * r / (1 + r), 1.0 / (1 + r)
 
     def _train_proliferation_mlp(self, verb=True):
-        """Proliferation MLP along the trajectories self.prot (branching and birth rate of the dilution)."""
+        """Proliferation MLP along the trajectories in the units of the simulations (_sim_prot: the reference proteins
+        of the refine SDE) (branching and birth rate of the dilution)."""
         ns = self.n_stimuli
         # Proliferation MLP for the simulations: branching (simulate_with_proliferation) and birth rate of the dilution
         if not self.proliferation_mlp:
@@ -5989,6 +7619,8 @@ class NetworkModel:
                     first = int(np.flatnonzero(cond == c)[0])
                     g_idx = (np.arange(self.prot.shape[1] - ns) if self.gene_mask is None
                              else np.flatnonzero(self.gene_mask[first, ns:]))
+                    if self.growth_cols is not None:  # genes of the proliferation rates only
+                        g_idx = np.intersect1d(g_idx, self.growth_cols)
                     slots = np.flatnonzero(slot_cond == c)
                     cols.append(g_idx)
                     if not len(slots):
@@ -6001,6 +7633,14 @@ class NetworkModel:
                     nets.append(fit(rows, np.concatenate([np.arange(ns), ns + g_idx]),
                                     f" in condition {self.condition_names[c]}"))
                 self.prolif_network = ConditionProliferation(nets, cols, cond, list(self.condition_names))
+            elif self.growth_cols is not None:
+                # Proteins of the genes of the proliferation rates only (growth_cols): one condition reading them
+                from ..inference.proliferations import ConditionProliferation
+                gc = np.asarray(self.growth_cols)
+                if verb:
+                    print(f"[refine_network_degradations] ProliferationMLP on the {len(gc)} genes of the proliferation rates")
+                net = fit(None, np.concatenate([np.arange(ns), ns + gc]))
+                self.prolif_network = ConditionProliferation([net], [gc], np.zeros(1, dtype=int))
             else:
                 self.prolif_network = fit(None, np.arange(self.prot.shape[1]))
             if verb:
@@ -6025,20 +7665,27 @@ class NetworkModel:
         b = None if b is None else np.asarray(b, dtype=float)
         return None if b is None or not np.isfinite(b).any() else (float(np.nanmin(b)), float(np.nanmax(b)))
 
+    def _simulation_seed(self):
+        """Seed of every simulation (WT, KO/OV, test) and of its count draws: the model seed, 0 when it is None, so
+        that the WT and each perturbation share their random numbers (common random numbers)."""
+        return 0 if self.seed is None else int(self.seed)
+
     def _nearest_states(self, X, K, V):
         """
         Nearest trajectory state of simulated states (rates without the MLP, stimulus effects): among the observed
         states of the sample at a given time (X, K (T, n, G_tot) proteins and forcing modes kon_beta of the trajectories,
         V (T, n) observed; at the nearest observed time of the sample if none is, the earlier one on a tie; every state
         of that time if the sample has none), the nearest by match_distance (kon of the simulated state, at the stimulus
-        of its time, against the forcing modes, weight match_kon_weight). Returns f(P, kon, t) -> slot of the nearest
-        state of each row of P, kon (rows, G_tot) at time index t; rows by blocks of 2000 (memory), the scales of the
-        distance being those of the first block.
+        of its time, against the forcing modes, weight match_kon_weight), on the genes of the proliferation rates only
+        (growth_cols). Returns f(P, kon, t) -> slot of the nearest state of each row of P, kon (rows, G_tot) at time
+        index t; rows by blocks of 2000 (memory), the scales of the distance being those of the first block.
         """
         ns, w = self.n_stimuli, self.match_kon_weight
         V = np.asarray(V, dtype=bool)
         t_obs = np.flatnonzero(V.any(axis=1))
         block = 2000
+        # Genes of the proliferation rates only (growth_cols), every gene without the list
+        gc = slice(None) if getattr(self, 'growth_cols', None) is None else np.asarray(self.growth_cols)
 
         def find(P, kon, t):
             if V[t].any() or not len(t_obs):
@@ -6046,8 +7693,8 @@ class NetworkModel:
             else:
                 t_ref = int(t_obs[np.argmin(np.abs(t_obs - t) + 1e-3 * (t_obs > t))])
             ok = np.flatnonzero(V[t_ref]) if V[t_ref].any() else np.arange(X.shape[1])
-            P, kon = np.asarray(P)[:, ns:], np.asarray(kon)[:, ns:]
-            Xr, Kr = X[t_ref, ok, ns:], K[t_ref, ok, ns:]
+            P, kon = np.asarray(P)[:, ns:][:, gc], np.asarray(kon)[:, ns:][:, gc]
+            Xr, Kr = X[t_ref, ok, ns:][:, gc], K[t_ref, ok, ns:][:, gc]
             out, scales = np.zeros(len(P), dtype=int), None
             for i in range(0, len(P), block):  # match_distance, scales of the first block
                 sl = slice(i, i + block)
@@ -6101,13 +7748,29 @@ class NetworkModel:
         if r_t is None or r_s is None or self.modes is None or len(self.modes) != len(r_t):
             raise ValueError(f"[{tag}] free-running fit: real cells of the data unavailable (set_real_cells)")
         cells = np.arange(len(r_t))
-        kon_real = np.asarray(self.modes, dtype=float)
+        kon_real = np.asarray(self._hard_targets(), dtype=float)
         post = None if self._soft_targets_missing(cells, 'free-running fit') else \
             self._posterior_levels(kon_real, cells, r_s, ks)
         obs_kon = kon_real if post is None else (post[0] * post[1]).sum(axis=-1)
         # Ordinal cost on these soft targets: their expected warped targets (as the network fit and the OT)
         warp = None if post is None or (self.sde_mode_cost or self.fit_ot_cost) != 'ordinal' else \
             np.stack(self._warped_targets(kon_real, cells, r_s, ks, lam=0.0), axis=1)
+        # Multiome: targets of sigma (RNA level / gate, under the same posteriors as the targets) and gates as weights
+        gates_obs = gates_hard = None
+        if self.cell_gates is not None:
+            gates_hard = self.cell_gates
+            gates_obs = gates_hard if post is None or self.cell_gates_soft is None else self.cell_gates_soft
+            jg = np.array(sorted(self.joint_states), dtype=int)  # genes with regions only
+            kb_c = (kb[np.minimum(r_s, kb.shape[0] - 1)] if kb.ndim == 3 else kb[None])[:, jg]
+
+            def to_sigma(k, gt):
+                out = np.array(k, dtype=float)
+                pos_ = gated_targets(sigmoid_target(out[:, jg], kb_c[..., 0], kb_c[..., 1]), gt[:, jg])
+                out[:, jg] = kb_c[..., 0] + pos_ * (kb_c[..., 1] - kb_c[..., 0])
+                return out
+            obs_kon, kon_hard = to_sigma(obs_kon, gates_obs), to_sigma(kon_real, gates_hard)
+        else:
+            kon_hard = kon_real
         X = y_prot.reshape(T, N_tot, G)
         ri_all = np.asarray(real_idx, dtype=int).reshape(T, N_tot)
         R = None if mode != 'sde2' else np.asarray(self.rna if rna is None else rna, dtype=float).reshape(T, N_tot, G)
@@ -6139,6 +7802,18 @@ class NetworkModel:
             cond = np.asarray(self.sample_conditions, dtype=int)
         else:
             cond = np.zeros(len(samples_id), dtype=int)
+        # Multiome: chromatin network learned with the GRN (not inside fit_network); separate per-condition fits: held
+        # (one network shared by the conditions), its gates, dynamics and fragment term kept as in the simulations
+        chrom, chrom_cells = None, None
+        setup = self._sde_chrom(in_loop=tag == 'fit_network', mode=mode)
+        if setup is not None:
+            chrom, chrom_cells = setup
+            if separate:
+                chrom['hold'] = True
+                if tag != 'fit_network':  # simulations at the speeds and scales of chrom_net, as these fits
+                    self.chrom_kbar_t = self.chrom_scale_t = None
+                if verb:
+                    print(f"[{tag}] separate per-condition fits: chromatin network held (shared by the conditions)")
         groups = []
         for s_idx, s in enumerate(samples_id):
             slots = np.flatnonzero(samples_rows[:N_tot] == s)
@@ -6176,7 +7851,7 @@ class NetworkModel:
                      idx=min(s_idx, basal.shape[0] - 1) if inter.ndim < 3 else min(s_idx, inter.shape[0] - 1),
                      targets=[None if c_ is None else obs_kon[c_] for c_ in obs_cells],
                      # hard modes (basins) of the same cells: gene weights of ot_gene_weight_schedule, as the OT
-                     hard=[None if c_ is None else kon_real[c_] for c_ in obs_cells],
+                     hard=[None if c_ is None else kon_hard[c_] for c_ in obs_cells],
                      wtargets=None if warp is None else [None if c_ is None else warp[c_] for c_ in obs_cells],
                      start_ok=start_ok)
             if mode == 'sde2':  # normalised mRNA m = M c s / k1 (mean kon s, as the bridges)
@@ -6239,16 +7914,14 @@ class NetworkModel:
                     g['nearest'] = nearest
             act = self.active_genes(s_idx)
             g['gmask'] = None if act is None else act.astype(float)  # genes of the sample's condition
-            if self._memory_filter():  # kon of the start states: initial kon read on the mRNA
-                g['K0'] = np.asarray(kon_targets, dtype=float).reshape(T, N_tot, G)[:, slots]
-            if self.targets_accounting_late_mrna:  # modes read on the mRNA: kon at the lagged node of each class
-                # mRNA rates with the mean birth of the sample's states at the end of each interval (mrna_dilution)
-                b_end = [None if be_all is None else np.array([float(np.mean(be_all[t + 1, slots]))])
-                         for t in range(T - 1)]
-                lc = [self._lag_classes(self._mrna_d0(np.array([s_idx]), b_end[t]), times[t + 1] - times[t])
-                      for t in range(T - 1)]
-                g['lag'] = np.stack([lag[0] for lag, _ in lc])  # (T - 1, K) hours
-                g['lag_w'] = lc[0][1][0]                         # (K, G) classes of the targets
+            if gates_obs is not None:  # multiome: gates of the observed cells (weights of their targets of sigma)
+                g['gate_Y'] = [None if c_ is None else gates_obs[c_] for c_ in obs_cells]
+                g['hard_gate'] = [None if c_ is None else gates_hard[c_] for c_ in obs_cells]
+            if chrom is not None:  # multiome: chromatin of the starts, fragments of the targets
+                ri_s = ri_all[:, slots]
+                p_open, L_cells = chrom_cells
+                g['C0'] = np.where((ri_s >= 0)[..., None], p_open[np.maximum(ri_s, 0)], p_open.mean(axis=0))
+                g['chrom_L'] = [None if c_ is None else L_cells[c_] for c_ in obs_cells]
 
             groups.append(g)
         basal_rows = np.asarray(basal, dtype=float)
@@ -6297,19 +7970,24 @@ class NetworkModel:
                 only_max_horizon=only_max_horizon,
                 seed=task_seed(self.seed, *key), verb=verb > 1 if tag == 'fit_network' else verb,
                 spec=self._spec_grn(), support_tol=self.seuil_min_network_intensity,
-                memory_filter=self._memory_filter(),
                 prot_weight=0.0 if mode == 'ode' and (self.proteins_observed or self.observed_prot is not None)
                 else float(self.sde_protein_weight or 0.0),  # ODE on observed proteins: no proximity term
                 mrna_dilution=self.mrna_dilution_on(),
                 qut_level=self.qut_level if free else None, mode_cost=self.sde_mode_cost or self.fit_ot_cost,
                 kon_weight=float(self.sde_kon_weight), mrna_weight=float(self.sde_mrna_weight), bptt=self.sde_bptt if free else None,
-                export_states=export_states, **prolif_kw(gs))
+                export_states=export_states, chrom=chrom, **prolif_kw(gs))
 
         self._sde_states = [] if export_states else None
         try:
             if not separate:
                 theta, basal_new, d1_t, eps_t, scale_t, hist = run(groups, inter, basal_rows, 1, (3,))
                 hists = [hist]
+                if hist.get('chrom') is not None and tag == 'fit_network':
+                    # In the loop: only the speeds persist, centres of the speed priors of the next chromatin fits
+                    k_ = np.asarray(hist['chrom']['kbar'][0], dtype=float)
+                    self._chrom_kbar_prior = k_ if np.isfinite(k_).any() else None
+                elif hist.get('chrom') is not None:
+                    self._store_sde_chrom(hist['chrom'], verb=verb, tag=tag)
                 if export_states:
                     self._sde_states += [dict(e, sample=groups[e['gi']]['sample']) for e in hist.get('states', [])]
             else:
@@ -6354,16 +8032,15 @@ class NetworkModel:
         theta = np.where(np.abs(theta) < self.seuil_min_network_intensity, 0.0, theta)  # absent edges, as after every fit
         return basal_new, theta, d1_t, eps_t, scale_t, cond
 
-    def _refine_trajectories_network(self, kon_targets, d1, times, N_tot, ks, valid, samples_id, verb=True,
-                                     y_prot_given=None, inter_given=None):
+    def _refine_trajectories_network(self, kon_targets, d1, times, N_tot, ks, valid, samples_id, verb=True):
         """Proteins along the couplings of fit_network towards kon_targets (relaxation d1) and network refitted on
-        them (final fit, without flow-matching term; inter_simul_ref as reference if given; y_prot_given: these
-        proteins instead; inter_given: network of reference and start instead of that of fit_network, e.g. in the
-        units of y_prot_given). Only on the support of the network of fit_network (its zeros stay zeros; per condition
-        with separate fits), without pruning. Returns (y_prot, basal, inter)."""
+        them (inference_network_multi, final fit, without flow-matching term; inter_simul_ref as reference if given).
+        Only on the support of the network of fit_network (its zeros stay zeros; per condition
+        with separate fits), without pruning; bounds x c_e as in the loops (_debias_settings). Returns
+        (y_prot, basal, inter)."""
         ns = self.n_stimuli
         basal_ref = self.basal.copy()
-        inter_ref = self.inter.copy() if inter_given is None else np.array(inter_given, dtype=float)
+        inter_ref = self.inter.copy()
         if self.inter_simul_ref is not None:
             inter_ref = self._normalize_theta(self.inter_simul_ref, self.inter.shape[-1], is_inter=True)
         # Network conditions refitted together (degradation_rates_per_condition = False): mean network as reference
@@ -6381,17 +8058,16 @@ class NetworkModel:
         prev_cols = [c[sup_all[c, g]] for g, c in enumerate(prev_cols)]
         self._max_bound_now = None  # refit: refinement corrections within refine_max_bound
         y_prot = self.estimate_trajectories(self.prot, times, d1, N=N_tot, kon_beta=kon_targets,
-                                            s=self.scale_proteins, birth=self._state_birth()) \
-            if y_prot_given is None else np.asarray(y_prot_given, dtype=float)
-        error = self._count_errors_per_sample(y_prot[valid], self.kon_beta[valid], ks,
-                                              self.inter if inter_given is None else np.asarray(inter_given, float),
-                                              self.basal, samples_id=samples_id,
-                                              samples_data=self.samples_data[valid])
-
+                                            s=self.scale_proteins, birth=self._state_birth())
         # Network targets as in fit_network (expected modes); the trajectories keep the forcing modes
         real_idx = getattr(self, 'traj_real_idx', None)
         targets = self.kon_beta if self._soft_targets_missing(real_idx, 'network refit') else \
             self._network_targets(self.kon_beta, real_idx)
+        real_v = None if real_idx is None else np.asarray(real_idx)[valid]  # multiome: gates of the targets
+        error = self._count_errors_per_sample(y_prot[valid], targets[valid], ks, self.inter,
+                                              self.basal, samples_id=samples_id,
+                                              samples_data=self.samples_data[valid], real=real_v)
+
 
         def fit_on(sels):
             return inference_network_multi(
@@ -6410,7 +8086,7 @@ class NetworkModel:
                 sigma_spec_grn=self._spec_grn(), **self._penalty_kw(ks, real_idx, targets, self.samples_data),
                 dist_targets=None if targets is self.kon_beta else self._distribution_targets(
                     self.kon_beta, real_idx, self.samples_data, self.times_data, ks, valid),
-                edge_support=support,
+                edge_support=support, debias=self._debias_settings(),
             )
 
         # Mean theta over fits on (time, sample, cell type)-stratified subsamples (single fit if one holds all)
@@ -6420,8 +8096,9 @@ class NetworkModel:
         if common and n_rows is not None and np.ndim(inter) == 2:  # kept per sample (one network for every condition)
             inter = np.repeat(np.asarray(inter)[None], n_rows, axis=0)
 
-        error_corrected = self._count_errors_per_sample(y_prot[valid], self.kon_beta[valid], ks, inter, basal,
-                                                        samples_id=samples_id, samples_data=self.samples_data[valid])
+        error_corrected = self._count_errors_per_sample(y_prot[valid], targets[valid], ks, inter, basal,
+                                                        samples_id=samples_id, samples_data=self.samples_data[valid],
+                                                        real=real_v)
         if verb:
             print("[refine_network_degradations] ratio errors", error, error_corrected)
         return y_prot, basal, inter
@@ -6461,6 +8138,7 @@ class NetworkModel:
         Returns (proteins, mRNA counts or None, kon, chromatin accessibility or None, times), rows = N cells per time.
         """
         ns = self.n_stimuli
+        sim_seed = self._simulation_seed()
         ks = sigmoid_amplitudes(ks)
         G_tot = self.prot.shape[1]
         P_traj = self._sim_prot()  # trajectory proteins in the units of the network of the simulations
@@ -6495,6 +8173,8 @@ class NetworkModel:
             m_counts = m_state.copy()
         if chrom0 is not None:
             chrom_lvl = np.repeat(chrom0.lvl[None], N * len(times), axis=0)
+            if self.chromatin is None:  # inferred chromatin: levels of the real cells of the start states
+                chrom_lvl = self._initial_chrom_levels(chrom_lvl, starts, N, sim_seed)
 
         ### Actualize times_simulation
         times.sort()
@@ -6553,7 +8233,7 @@ class NetworkModel:
             """kon of the rows gated by their chromatin: k_low + cbar (kon - k_low)."""
             if chrom0 is None:
                 return
-            cbar = np.array([chrom_gate(chrom_values(chrom_lvl[r], chrom0.c_levels), chrom0.w, chrom0.has_region)
+            cbar = np.array([chrom_gate(chrom_values(chrom_lvl[r], chrom0.c_levels), chrom0.w, chrom0.has_region, chrom0.g0)
                              for r in rows])
             kon_vector[rows, ns:] = low_cells[:, ns:] + cbar[:, ns:] * (kon_vector[rows, ns:] - low_cells[:, ns:])
 
@@ -6651,6 +8331,7 @@ class NetworkModel:
             t_rec = delta_t * u_growth[1:] if (_branching or _mlp_birth) else delta_t
 
             degradations = self.d_t[cnt].copy()
+            chrom_cnt = self._chrom_interval(chrom0, cnt)  # speeds and scales of the chromatin of the interval
             if self.simulation_stochastic:
                 degradations[0, :] = degradations[1, :] * self.ratios[cnt] # * (1 + np.sqrt(cnt))
                 degradations[0, :] = np.clip(degradations[0, :], degradations[1, :] * self.min_ratio, degradations[1, :] * self.max_ratio)
@@ -6735,35 +8416,8 @@ class NetworkModel:
 
             mrna_pdmp = mrna_mode and bool(self.simulation_stochastic)
             stoch, scale_p = bool(self.simulation_stochastic), self.scale_proteins
-            # mRNA memory (targets_accounting_late_mrna), counts drawn from kon (no explicit mRNA PDMP): the kon of each
-            # target of the end state is read at the lagged node of its class (_lag_classes, its sample's d0), recorded
-            # per cell
-            lag_on = self.targets_accounting_late_mrna and not mrna_pdmp
             t_rec_base = np.atleast_1d(t_rec).astype(float)
-            t_rec_cells, i_orig, i_lag = [t_rec] * N, [np.arange(len(t_rec_base))] * N, [None] * N
-            lag_w = None
-            if lag_on:
-                b_lag = None
-                if self.mrna_dilution_on():  # mRNA rate d0 + b with the birth of each cell at the start of the interval
-                    if b_cells is not None:
-                        b_lag = b_cells
-                    elif heads is not None:
-                        b_lag = np.zeros(N)
-                        for n in range(N):
-                            head = heads[head_of_cell[n]]
-                            if head is not None:
-                                b0_ = head_rates(head, P_start[n], stim_cells[n])[0]
-                                if b_bounds is not None:
-                                    b0_ = float(np.clip(b0_, *b_bounds))
-                                b_lag[n] = max(b0_ + b_off[n], 0.0)
-                lag_c, lag_w = self._lag_classes(self._mrna_d0(s_cells, b_lag), delta_t)  # (N, K), (N, K, G_tot)
-                t_lag = delta_t - lag_c
-                for n in range(N):
-                    ok = (t_lag[n] > 0) & (t_lag[n] < delta_t)
-                    tr = np.unique(np.concatenate([t_rec_base, t_lag[n][ok]]))
-                    t_rec_cells[n] = tr
-                    i_orig[n] = np.searchsorted(tr, t_rec_base)
-                    i_lag[n] = [int(np.searchsorted(tr, tl)) if o else None for tl, o in zip(t_lag[n], ok)]
+            t_rec_cells, i_orig = [t_rec] * N, [np.arange(len(t_rec_base))] * N
 
             # The worker gets only its cell's rows (no self, no full arrays): joblib pickles the closure with every
             # batch of tasks, so capturing the model or the state arrays made the simulation several times slower
@@ -6785,7 +8439,7 @@ class NetworkModel:
                     b_vec[ns:] = _b_cells[n]
                 ch = None
                 if chrom0 is not None:  # chromatin of the cell (levels updated in place by the simulation)
-                    ch = copy.copy(chrom0)
+                    ch = copy.copy(chrom_cnt)
                     ch.lvl = lvl0.copy()
                 def run(P_, M_, b_, t_):
                     g_ = np.exp(_kappas[n] * b_)
@@ -6836,19 +8490,13 @@ class NetworkModel:
                 return sim, (None if ch is None else ch.lvl)
 
             outputs = Parallel(n_jobs=-1)(
-                delayed(seeded_call)(task_seed(self.seed, 4, cnt, n), run_main_loop_for_cell, n,
+                delayed(seeded_call)(task_seed(sim_seed, 4, cnt, n), run_main_loop_for_cell, n,
                                      prot_modified[start_index + n, :],
                                      None if m_state is None else m_state[start_index + n, :],
                                      None if chrom_lvl is None else chrom_lvl[start_index + n],
                                      _t_rec=t_rec_cells[n])
                 for n in range(0, N))
             results = [o[0] for o in outputs]
-            # Proteins (K, N, G_genes) the lag of each class before the end state (the start of the interval at most)
-            P_lag = None
-            if lag_on:
-                P_lag = np.array([[results[n].p[i_lag[n][k]][ns - 1:] if i_lag[n][k] is not None
-                                   else prot_modified[start_index + n, ns:] for n in range(N)]
-                                  for k in range(lag_w.shape[1])])
 
             for idx, n in enumerate(range(0, N)):
                 # result.p[-1] has shape (G_tot-1,): indices 1..G_tot-1 of the state
@@ -6864,8 +8512,6 @@ class NetworkModel:
                 off = ~self.cell_gene_mask(s_cells)
                 off[:, :ns] = False
                 prot_modified[end_index:end_index + N][off] = prot_modified[start_index:start_index + N][off]
-                if P_lag is not None:
-                    P_lag[:, off[:, ns:]] = prot_modified[start_index:start_index + N, ns:][off[:, ns:]]
                 if mrna_pdmp:
                     m_state[end_index:end_index + N][off] = m_state[start_index:start_index + N][off]
 
@@ -6891,17 +8537,16 @@ class NetworkModel:
                 P_end = prot_modified[end_index:end_index + N, ns:].copy()
                 M_end = None if not mrna_pdmp else m_state[end_index:end_index + N, ns:].copy()
                 L_end = None if chrom0 is None else chrom_lvl[end_index:end_index + N].copy()
-                P_lag_end = None if P_lag is None else P_lag.copy()
+                # Own stream per interval: the same uniforms in every simulation (common random numbers)
+                rng_b = np.random.default_rng(task_seed(sim_seed, 12, cnt))
                 for grp in groups:
                     weights = np.exp(log_weights[grp] - log_weights[grp].max())
-                    src = grp[np.random.choice(len(grp), len(grp), replace=True, p=weights / weights.sum())]
+                    src = grp[rng_b.choice(len(grp), len(grp), replace=True, p=weights / weights.sum())]
                     prot_modified[end_index + grp, ns:] = P_end[src]
                     if M_end is not None:
                         m_state[end_index + grp, ns:] = M_end[src]
                     if L_end is not None:
                         chrom_lvl[end_index + grp] = L_end[src]
-                    if P_lag_end is not None:
-                        P_lag[:, grp] = P_lag_end[:, src]
 
             # Set stim values at step boundary from schedule (authoritative source).
             prot_modified[end_index:end_index + N, :ns] = stim_cells
@@ -6909,27 +8554,21 @@ class NetworkModel:
             # Each cell with its own sample's basal and mixture (index-based, as basal_cells)
             n_samp = basal_t.shape[1] if basal_t.ndim == 3 else (ks.shape[0] if ks.ndim == 3 else 1)
             prot_read = prot_modified[end_index:end_index + N, :]
-            mem = None
-            if P_lag is not None:  # kon read on the mRNA: single lagged node of the class of each target
-                mem = PathProt.zeros(N, P_lag.shape[0], prot_read.shape[1])
-                mem.nodes[:, :, :ns] = prot_read[:, None, :ns]
-                mem.nodes[:, :, ns:] = np.swapaxes(P_lag, 0, 1)
-                mem.weights[:, 0] = 0.0
-                mem.weights[:, 1:] = lag_w
             kon_vector[end_index:end_index+N, ns:] = self._kon_read(
-                prot_read, mem, ks, inter_t[cnt], basal_t[cnt], np.arange(n_samp), s_cells)[:, ns:]
+                prot_read, ks, inter_t[cnt], basal_t[cnt], np.arange(n_samp), s_cells)[:, ns:]
             gate_rows(np.arange(end_index, end_index + N))
 
             if mrna_mode:
                 rows = slice(end_index, end_index + N)
+                u_cnt = common_uniforms(sim_seed, m_state[rows, ns:].shape, 13, cnt)
                 if mrna_pdmp:
-                    m_counts[rows, ns:] = np.random.poisson(m_state[rows, ns:])
+                    m_counts[rows, ns:] = common_poisson(m_state[rows, ns:], u_cnt)
                 else:
                     # ODE interval: mRNA at its mean given the proteins, counts from the NB of the modes
                     mean_kon = k1_cells[:, ns:] * kon_vector[rows, ns:]
                     m_state[rows, ns:] = mean_kon / c_cells[:, ns:]
-                    m_counts[rows, ns:] = np.random.negative_binomial(
-                        np.maximum(mean_kon, 1e-8), c_cells[:, ns:] / (c_cells[:, ns:] + 1.0))
+                    m_counts[rows, ns:] = common_nb(np.maximum(mean_kon, 1e-8),
+                                                    c_cells[:, ns:] / (c_cells[:, ns:] + 1.0), u_cnt)
                 m_counts[rows, :ns] = stim_cells / self.scale_proteins * self.scale_mrnas
 
             if verb:
@@ -6937,10 +8576,8 @@ class NetworkModel:
 
         self.simulation_stochastic = simulation_stochastic_orig
         chrom_values_rows = None
-        if chrom0 is not None:
-            chrom_values_rows = np.array([chrom_values(lv, chrom0.c_levels) for lv in chrom_lvl])
-        if self.prot_factor is not None:  # simulated proteins back in the units of fit_network (outputs)
-            prot_modified = prot_modified * np.asarray(self.prot_factor, dtype=float)[None, :]
+        if chrom0 is not None:  # level of each allele (rows, A, R): fragments are drawn per allele
+            chrom_values_rows = chrom0.c_levels[np.arange(chrom0.R)[None, None, :], chrom_lvl]
         return prot_modified, m_counts, kon_vector, chrom_values_rows, times_simulation
 
 
@@ -6951,7 +8588,7 @@ class NetworkModel:
         schedule_times : times of the rows of stimulus_schedule (step function, a value holding from its
             time on); None = the inference times (rows of the inference schedule).
         """
-        seed_everything(self.seed)
+        seed_everything(self._simulation_seed())
 
         times.sort()
         times_train = np.sort(np.unique(self.times_data))
@@ -6972,7 +8609,7 @@ class NetworkModel:
         y_prot, y_mrna, kon_vector, y_chrom, times_simul = self.simulate_trajectories(
             times, times_train, ks, N=N, verb=verb, samples_data=samples_data_sim)
         self.mrna_simul = y_mrna    # explicit mRNA counts (simulation_mrnas_direct), else None
-        self.chrom_simul = y_chrom  # chromatin accessibility (N * T, R) with self.chromatin, else None
+        self.chrom_simul = y_chrom  # chromatin accessibility per allele (N * T, A, R) with chromatin, else None
 
         self.prot = y_prot
         self.kon_theta = kon_vector
@@ -6980,47 +8617,27 @@ class NetworkModel:
 
 
 
-    def _mode_masses(self, resp, x, vect_t, times, ks, c, depth):
-        """Mode masses per time, as _assign_basins(final=True) of the mixture (mean-preserving with mean_forcing_em if hard_em)."""
-        out = {}
-        for t in times:
-            m = vect_t == t
-            if not (self.hard_em and self.preserve_mean_values):
-                p = resp[m].sum(axis=0)
-                out[t] = p / (p.sum() + EPS)
-            else:
-                out[t] = _compute_nu_with_temporal_constraint(resp[m], x[m], ks, c, len(ks), self.mean_forcing_em,
-                                                               s=None if depth is None else depth[m])
-        return out
-
     def _posteriors_and_masses(self, x, vect_t, ks, c, depth=None, transit=0):
         """
-        Posteriors and mode masses per time of cells classified with fixed modes (ks, c), as in the mixture fit:
-        masses from uniform-prior posteriors, their time mean as prior of the posteriors, final masses per time; with
-        the levels of the continuous model, the MAP weights per time of the grid (transit: transition levels per interval
-        of the training, only the masses of the modes and transitions re-estimated).
+        Posteriors (N, L) and masses per time {t: (L,)} of cells under the fixed levels (ks, c) of the continuous model:
+        the MAP weights per time of the grid (transit: transition levels per interval of the training, only the masses of
+        the modes and transitions re-estimated); a single mode holds every cell.
         """
         set_depth_model(self.depth_model)
         if len(ks) >= 2:
             return grid_weights_fixed(x, vect_t, ks, c, s=depth, transit=int(transit or 0))
-        times = np.sort(np.unique(vect_t))
-        resp0, _ = predict_resp(x, ks, c, s=depth)
-        nu0 = self._mode_masses(resp0, x, vect_t, times, ks, c, depth)
-        pi_glob = np.sum([nu0[t] * np.mean(vect_t == t) for t in times], axis=0)
-        resp, _ = predict_resp(x, ks, c, pi=pi_glob, forcing=self.mean_forcing_em if self.hard_em else 1.0, s=depth)
-        return resp, self._mode_masses(resp, x, vect_t, times, ks, c, depth)
+        return np.ones((len(x), 1)), {t: np.ones(1) for t in np.sort(np.unique(vect_t))}
 
     def fit_mixture_test(self, data_rna, ks, c, verb=False, depth=None, transit=None):
         """Classify test cells into mixture modes using fixed kinetic parameters (ks, c and the transition levels
         transit (G_tot,) of the training).
 
         Sets self.modes, self.basins, self.proba_init, and self.pi_init (mode masses per time, computed on the test
-        cells as on the training ones: mean-preserving with mean_forcing_em if hard_em, never the training masses).
+        cells as on the training ones, never the training masses).
         """
         ns = self.n_stimuli
         N_cells, G_tot = data_rna.shape
         vect_t = data_rna[:, 0]
-        times = np.sort(np.unique(vect_t))
 
         frequency_modes_smooth = np.ones_like(data_rna, dtype=float)
         M = self.a.shape[-2] - 1  # number of mixture modes
@@ -7198,30 +8815,67 @@ class NetworkModel:
                 self.modes_soft[:, g] = tmp_soft
                 self.posteriors_soft[:, g, :tmp_post.shape[1]] = tmp_post
 
-    def _test_kappa(self, train, vect_samples_id, G_tot):
-        """Precision kappa (N_cells, G_tot) of the network prior on the levels of the test cells (_net_kappa): that of
-        their sample at the end of the training (train['net_kappa'], per training sample), the median over the
-        training samples for a sample absent from the training; required with the likelihood in the OT
-        (fit_likelihood 'network+ot')."""
-        kap_tr = train.get('net_kappa')
-        if kap_tr is None:
-            if self._fit_likelihood() == 'network+ot':
-                raise ValueError("infer_test with fit_likelihood = 'network+ot' needs net_kappa.npy "
-                                 "(rerun infer_network_structure)")
-            self._net_kappa = None
-            return
-        kap_tr = np.asarray(kap_tr, dtype=float)
-        ids = [str(x) for x in train.get('sample_ids', [])]
-        med = np.median(kap_tr, axis=0)
-        self._net_kappa = np.empty((len(vect_samples_id), G_tot))
-        for s in np.unique(vect_samples_id):
-            rows = np.asarray(vect_samples_id) == s
-            self._net_kappa[rows] = kap_tr[ids.index(str(s))] if str(s) in ids and ids.index(str(s)) < len(kap_tr) \
-                else med
+    def _set_test_joint_states(self, joint, data_rna, depth, vect_t, verb=False):
+        """
+        Multiome, test cells (infer_test, argument joint): joint posteriors of each gene with regions under the joint
+        mixture of the training (multiome.mixture.test_joint_posteriors, masses of the test cells per time), joint
+        basins by EMD under these masses (_joint_basins), the posteriors of the RNA grid seen alone (proba_init) and
+        the gates of the cells (set_joint_states); regions with the level posteriors, fragments and captures of the
+        test cells (chrom_regions), the chromatin network of infer_network_structure and its scales of the last
+        iteration (_chrom_ratio_ema).
+        """
+        from ..multiome.mixture import test_joint_posteriors, region_posteriors, combine_shared
+        from ..multiome.modules import members_of
+        N, G_tot = data_rna.shape
+        reg, a = joint['regions'], (self.a if self.a.ndim == 2 else self.a[0])
+        Ym, q, states = np.asarray(joint['Ym']), np.asarray(joint['q'], dtype=float), {}
+        mem = members_of(reg)
+        ll_mod = mem.loglik(Ym, q, reg['levels'])  # member fragments of the test cells at each level of each module
+        self._joint_test_view = {}
+        for g, J in joint['states'].items():
+            post, wu, wc = test_joint_posteriors(J, ll_mod, data_rna[:, g], depth, vect_t, float(a[-1, g]),
+                                                 self.depth_model)
+            Jt = dict(J, post=post.astype(np.float32), wu=wu, wc=wc)
+            view, Jt['basin_c'], Jt['basin_u'] = self._joint_basins(Jt, vect_t)
+            states[g] = Jt
+            # Posteriors of the levels of the RNA grid seen alone: the joint ones summed by level
+            L_v = self.proba_init.shape[2]
+            onehot = np.eye(L_v)[np.minimum(np.asarray(J['view'], dtype=int).ravel(), L_v - 1)]
+            self.proba_init[:, g, :] = post.reshape(N, -1) @ onehot
+            self._joint_test_view[g] = np.asarray(view, dtype=int)
+        # Shared regions: one posterior from all their genes, joint basins of the genes consistent on them
+        post_c, shared = combine_shared(states, region_posteriors(states, N, reg['levels']), Ym, q, mem, vect_t)
+        for g in self._shared_basins(states, post_c, shared, vect_t, verb=False):
+            self._joint_test_view[g] = np.asarray(states[g]['view'])[states[g]['basin_u'], states[g]['basin_c']]
+        self.set_joint_states(states, N, G_tot)
+        self.chrom_regions = dict(reg, post_c=post_c, capture=q, Ym=Ym)
+        self._readout_cache = self._fragment_lik_cache = None
+        self.chrom_net = joint.get('net')
+        self._chrom_ratio_ema = dict(joint.get('ratio') or {})
+        if verb:
+            share = {g: np.round(np.bincount(J['basin_c'], minlength=len(J['gate'])) / N, 2) for g, J in states.items()}
+            print(f"[infer_test] Joint states (u, c) of the {N} test cells, share of the chromatin states per gene: "
+                  + '; '.join(f'{g}: {v.tolist()}' for g, v in share.items())
+                  + (f"; chromatin network of {int(np.sum(self.chrom_net['fitted']))} regions"
+                     if self.chrom_net is not None else '; no chromatin network'))
+
+    def _joint_test_basins(self, ks, ks_cells):
+        """Genes with regions (multiome test cells): basins and modes at the RNA level of their joint basins (the
+        calibrated EMD of the RNA alone replaced), soft posteriors and expected modes from their joint posteriors."""
+        for g, view in self._joint_test_view.items():
+            obj = ks_cells[:, g, :] if ks_cells is not None else np.broadcast_to(ks[g][None, :], (len(view), ks.shape[1]))
+            self.basins[:, g] = view
+            self.modes[:, g] = obj[np.arange(len(view)), view]
+            if getattr(self, 'posteriors_soft', None) is not None:
+                pv = self.proba_init[:, g, :obj.shape[1]]
+                pv = pv / np.maximum(pv.sum(axis=1, keepdims=True), EPS)
+                self.posteriors_soft[:, g, :] = 0.0
+                self.posteriors_soft[:, g, :obj.shape[1]] = pv
+                self.modes_soft[:, g] = (pv * obj).sum(axis=1)
 
     def infer_test(self, data, vect_samples_id=None, verb=True, stimulus_schedule=None,
                    basal_ref=None, transition_rates=None, transition_effects=None, time_key='time', context=None,
-                   train=None):
+                   train=None, joint=None):
         """
         Test-set inference with the network fixed, in a single pass. train: dict of the training arrays (see
         _alpha_pool and _assign_calibrated_basins). The basins come from one EMD of the mixture probabilities,
@@ -7235,6 +8889,12 @@ class NetworkModel:
             Cell-type transition rates (inputs.load_transition_rates): constraint of the OT splits between types.
         transition_effects : dict or None
             Effects of the inference stimuli on the transition rates (inputs.load_transition_effects).
+        joint : dict or None
+            Multiome (_set_test_joint_states): joint states of the training {g: joint_state} ('states'), regions of the
+            mixture ('regions'), fragments 'Y' (N, R) and captures 'q' (N,) of the test cells, chromatin network of
+            infer_network_structure ('net') and its scales of the last iteration ('ratio'). The joint states (u, c) of
+            the test cells then come from their joint posteriors (EMD under the masses of the test cells), and the
+            single pass has the chromatin terms at their final weight.
         """
         if train is None:
             raise ValueError("infer_test needs the training arrays (rerun infer_network_structure to save basins_final)")
@@ -7261,6 +8921,8 @@ class NetworkModel:
 
         times = np.sort(np.unique(vect_t))
         samples_id = np.sort(np.unique(vect_samples_id))
+        # Real cells: the test cells (time and sample of the chromatin readout of the joint states)
+        self._real_t, self._real_sample_idx = vect_t, np.searchsorted(samples_id, vect_samples_id)
         self.gene_mask = None
         if hasattr(data, 'uns'):  # genes of each test sample's condition (select_genes_per_condition)
             self.set_gene_mask(data, [str(s) for s in samples_id], verb=verb)
@@ -7270,6 +8932,8 @@ class NetworkModel:
         else:
             self.fit_mixture_test(data_rna, self.a[:-1], self.a[-1], depth=self._depth_factors(data),
                                   transit=self.transit_nodes)
+        if joint is not None:  # multiome: joint states (u, c) of the test cells, on the raw counts and depths
+            self._set_test_joint_states(joint, data_rna, self._depth_factors(data), vect_t, verb=verb)
         # Trajectories on counts at the reference depth (the basins above used the raw counts and s)
         if self._depth_factors(data) is not None:
             data_rna = self._parse_input(data, time_key, scale_depth=True)
@@ -7304,7 +8968,8 @@ class NetworkModel:
                        'weight_prob': self._weight_prob(self.min_n_loops), 'reg_factor': 1.0}
         self._assign_calibrated_basins(train, vect_t, times, ks, ks_cells, cell_s, samples_id, G_tot,
                                        context['weight_prob'], act_cells=self.cell_gene_mask(cell_s))
-        self._test_kappa(train, vect_samples_id, G_tot)
+        if joint is not None:  # genes with regions: the RNA level of their joint basins
+            self._joint_test_basins(ks, ks_cells)
         if kov_cell_mask is not None:  # KO cells at the lowest mode, OV cells at the highest one
             self._force_kov_modes(kov_cell_mask, ks, ks_cells, lev_cells)
 
@@ -7372,3 +9037,22 @@ class NetworkModel:
         self.fit_mixture(data_rna)
         self.fit_network(data_rna, verb=verb)
         # self.refine_network_degradations()
+
+    def fit_multi(self, data_rna, atac, gene_names, verb=True):
+        """
+        fit with the chromatin (multiome, CardamomOT/multiome): joint RNA + ATAC mixture, then the network fit with
+        the chromatin network (self.chrom_net, its regions self.chrom_regions), as infer_mixture and
+        infer_network_structure with multiome = True. data_rna as in fit; atac: AnnData of the fragments of the same
+        cells (rows of data_rna), var the peaks, obs['atac_capture'] the capture of each cell, uns['peak_gene_links']
+        the table (peak, gene, w); gene_names: the genes of the columns of data_rna after the time.
+        """
+        from ..multiome import atac_data, chromatin_regions
+        self.multiome = True
+        from ..multiome.mixture import with_fragments
+        self.atac = atac_data(atac, gene_names, self.n_stimuli, copies=self.atac_copies,
+                              eps_prior=self.atac_eps_prior, groups=np.asarray(data_rna)[:, 0], verb=verb)
+        self.fit_mixture(data_rna)  # sets the joint states of the genes with modules
+        # Modules of the chromatin network fit (infer_network_structure loads them from chromatin_mixture.npz)
+        if self.joint_states:
+            self.chrom_regions = with_fragments(chromatin_regions(self, gene_names), self.atac)
+        self.fit_network(data_rna, verb=verb)

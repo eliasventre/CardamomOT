@@ -14,6 +14,10 @@ Usage:
 Required input files:
     - Data/data_<split>.h5ad: count matrix with degradation rates
     - cardamom/modes.npy, basins.npy, mixture_parameters.npy, mixture_transit_nodes.npy: from infer_mixture.py
+    - cardamomOT/ref_network_chrom.csv (multiome, select_genes): prior of the chromatin network (regulators x regions,
+      as ref_network; prior_network_pen for the edges absent from it)
+    - cardamom/chromatin_mixture.npz (multiome): joint states (u, c) of the genes with regions and their basins, and
+      Data/atac.h5ad (fragments of the regions, for the chromatin network along the trajectories)
     - Data/data_prot.h5ad (optional): proteins of the cells (same cell and gene names, any unit per gene): the network is
       then fitted by an EM on the real cells, without trajectories (fit_observed_proteins); scale of each gene saved in
       cardamomOT/protein_scale.npy
@@ -24,6 +28,11 @@ Output files:
       its regulators, split in proportion to |theta|), as inter
     - cardamom/basal.npy: basal expression parameters per sample (n_samples×G)
     - cardamom/alpha.npy: cellular scaling factors
+    - cardamomOT/alpha_chrom.npy (multiome): switch fractions of the regions along the trajectories (T - 1, N, R)
+    - cardamomOT/chrom_context.npz (multiome): ratio of the scales of the chromatin and network terms of the transport
+      per interval (sample, index of t_from, index of t_to) at the last iteration (infer_test)
+    - cardamomOT/chrom_levels_final.npy (multiome): accessibility level of each region in the final joint basin of
+      each cell (N_cells, R), for the fragments of the check steps
     - cardamomOT/couplings.npz: final soft couplings of the trajectories between consecutive observed times
     - cardamomOT/transition_rates_corrected.json: samples with a transition constraint: prescribed transitions, those
       consistent with the final plans, model and realised splits of the types per interval
@@ -112,6 +121,35 @@ def main(argv):
         model.proba_init = np.load(os.path.join(p, 'cardamomOT', 'proba_init.npy'))
         model.a = np.load(os.path.join(p, 'cardamomOT', 'mixture_parameters.npy'))
         model.transit_nodes = np.load(os.path.join(p, 'cardamomOT', 'mixture_transit_nodes.npy'))
+        # Multiome: joint states (u, c) of the genes with regions, gates of the cells
+        from CardamomOT.multiome import attach_atac, load_chromatin_regions, load_joint_states
+        model.set_joint_states(load_joint_states(os.path.join(p, 'cardamomOT'), list(adata.var_names), model.n_stimuli),
+                               adata.n_obs, adata.shape[1] + model.n_stimuli)
+        if model.joint_states:  # regions and fragments of the chromatin network fit
+            regions = load_chromatin_regions(os.path.join(p, 'cardamomOT'))
+            atac = attach_atac(model, adata, p, verb=False)
+            from CardamomOT.multiome.mixture import with_fragments
+            model.chrom_regions = with_fragments(regions, atac)
+            # Prior of the chromatin network (select_genes, multiome.links): regulators x peaks, per module the
+            # strongest prior of its member peaks
+            chrom_ref = os.path.join(p, 'cardamomOT', 'ref_network_chrom.csv')
+            if os.path.exists(chrom_ref):
+                df = pd.read_csv(chrom_ref, index_col=0)
+                df.index = df.index.astype(str).str.upper()
+                rows = ['__stimulus__'] * model.n_stimuli + [g.upper() for g in adata.var_names]
+                df = df.reindex(index=rows)
+                cols = {}
+                m_reg, m_peak = np.asarray(regions['member_region'], dtype=int), np.asarray(regions['member_peak'])
+                for r, name in enumerate(str(x) for x in regions['modules']):
+                    sub = df.reindex(columns=list(m_peak[m_reg == r])).to_numpy(dtype=float)
+                    k = np.nan_to_num(np.abs(sub), nan=-1.0).argmax(axis=1)
+                    cols[name] = sub[np.arange(len(sub)), k]
+                df = pd.DataFrame(cols, index=rows).fillna(1.0)
+                model.ref_network_chrom = df.to_numpy()
+                v = model.ref_network_chrom[model.n_stimuli:]
+                print(f"[infer_network_structure] Prior of the chromatin network (ref_network_chrom.csv): "
+                      f"{np.mean(np.abs(v) >= 1) * 100:.0f}% of the regulator-region pairs allowed at full weight, "
+                      f"{int(np.sum(np.abs(v) > 1))} signed, the others at prior_network_pen = {model.prior_network_pen}")
 
         print(f"[infer_network_structure] Loaded mixture parameters ({model.a.shape[-2] - 1} modes max)")
     except FileNotFoundError as e:
@@ -429,7 +467,10 @@ def main(argv):
         pd.DataFrame([{'target': genes_list[r['target']], 'condition': r['condition'], 'fit': r.get('fit', 0),
                        'n_candidates': r['n_candidates'], 'k': r['k'],
                        'kept': ';'.join(genes_list[j] for j in r['kept']),
+                       'anchor': 'basal' if r.get('anchor') is None else genes_list[r['anchor']],
                        'deviance_scale': r.get('scale', np.nan),
+                       'debias': ';'.join(f'{genes_list[j]}:{c:.3g}' for j, c in zip(*r['debias']))
+                       if 'debias' in r else '',
                        'path_k': ';'.join(str(k) for k, _, _ in r['scores']),
                        'path_deviance': ';'.join(f'{d:.4g}' for _, d, _ in r['scores']),
                        'path_criterion': ';'.join(f'{e:.4g}' for _, _, e in r['scores'])} for r in bic_tab]
@@ -460,19 +501,53 @@ def main(argv):
     np.save(os.path.join(cardamom_dir, 'data_kon_theta'), model.kon_theta)
     np.save(os.path.join(cardamom_dir, 'data_kon_beta'), model.kon_beta)
     np.save(os.path.join(cardamom_dir, 'alpha'), model.alpha)
-    # Final basin of each training cell for each gene (EMD and network): infer_test learns from them
+    ac_path = os.path.join(cardamom_dir, 'alpha_chrom.npy')  # multiome: switch fractions of the regions
+    if getattr(model, 'alpha_c', None) is not None:
+        np.save(ac_path, model.alpha_c)
+    elif os.path.exists(ac_path):
+        os.remove(ac_path)
+    # Final basin of each training cell for each gene (EMD and network): infer_test learns from them; their levels
+    # (kon), targets of refine_network_degradations
     np.save(os.path.join(cardamom_dir, 'basins_final'), model.basins.astype(np.int8))
+    np.save(os.path.join(cardamom_dir, 'modes_final'), model.modes)
+    chrom_path = os.path.join(cardamom_dir, 'chromatin_network.npz')  # multiome: chromatin network and speeds
+    if model.chrom_net is not None:
+        np.savez(chrom_path, modules=np.asarray(model.chrom_regions['modules'], dtype=str),
+                 **{k: np.asarray(v) for k, v in model.chrom_net.items() if v is not None})
+    elif os.path.exists(chrom_path):
+        os.remove(chrom_path)
+    gates_path = os.path.join(cardamom_dir, 'gates_final.npz')  # multiome: gates of the final joint basins
+    if model.cell_gates is not None:
+        np.savez(gates_path, hard=model.cell_gates, soft=model.cell_gates_soft)
+    elif os.path.exists(gates_path):
+        os.remove(gates_path)
+    lv_path = os.path.join(cardamom_dir, 'chrom_levels_final.npy')  # multiome: region levels of the final joint basins
+    if model.joint_states and model.cell_gates is not None:
+        np.save(lv_path, model._region_levels(np.arange(model.cell_gates.shape[0])))
+    elif os.path.exists(lv_path):
+        os.remove(lv_path)
+    # transit_destination_targets: network targets of the real cells and of their levels (refine_network_degradations)
+    dest_path = os.path.join(cardamom_dir, 'destination_targets.npz')
+    if model.modes_target is not None:
+        np.savez(dest_path, modes_target=model.modes_target, level_targets=model.level_targets.astype(np.float32),
+                 **({} if model.modes_soft_target is None else {'modes_soft_target': model.modes_soft_target}))
+    elif os.path.exists(dest_path):
+        os.remove(dest_path)
     # Context of the last iteration (Sinkhorn counter, mode-to-mode OT weight, basin probability weight)
     ctx = model.final_context
     np.save(os.path.join(cardamom_dir, 'n_iter_inference'),
             np.array([ctx['n_iter_reg'], ctx['weight_init'], ctx['weight_prob'], ctx['reg_factor']], dtype=float))
+    # Multiome: scales of the chromatin term of the transport at the last iteration (ratio per interval), reused by the
+    # single pass of infer_test
+    cc_path = os.path.join(cardamom_dir, 'chrom_context.npz')
+    ema = getattr(model, '_chrom_ratio_ema', None) or {}
+    if ema:
+        keys = np.array(list(ema.keys()), dtype=int).reshape(-1, 3)
+        np.savez(cc_path, sample=keys[:, 0], t_from=keys[:, 1], t_to=keys[:, 2],
+                 ratio=np.array(list(ema.values()), dtype=float))
+    elif os.path.exists(cc_path):
+        os.remove(cc_path)
     np.save(os.path.join(cardamom_dir, 'degradations'), model.d)
-    # Precision kappa of the network prior on the levels per (sample, gene) (infer_test, likelihood in the OT)
-    kappa_path = os.path.join(cardamom_dir, 'net_kappa.npy')
-    if getattr(model, 'net_kappa_samples', None) is not None:
-        np.save(kappa_path, model.net_kappa_samples)
-    elif os.path.exists(kappa_path):
-        os.remove(kappa_path)
     if model.observed_prot is not None:
         np.save(os.path.join(cardamom_dir, 'protein_scale'), model.protein_scale)
     # Growth of the states (R_opt) and their prior rates (use_recomputed_proliferation = False downstream); files of an

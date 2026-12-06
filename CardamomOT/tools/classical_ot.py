@@ -5,7 +5,9 @@ with its default parameters, solved by the scaling algorithm of Chizat et al. 20
 (Klein et al. 2025).
 
 Per sample and pair of consecutive timepoints: entropic unbalanced OT (Chizat et al. scaling algorithm) on
-the squared Euclidean distances of a PCA of log1p(counts / depth factor), divided by their median; source
+the squared Euclidean distances of a PCA of log1p(counts / depth factor), divided by their scale (ot_cost_scaling:
+median as WOT, spread or clipped mean) and taken relative to the nearest source of each target, as the cost of
+CardamomOT; source
 marginal ∝ exp(r Δt) with r the net proliferation rate of the cell over the interval (stimulus of the interval,
 stimulus_rates.interval_rates) when available, relaxed (lambda1) so that cells may grow or die, target marginal
 nearly strict (lambda2). Defaults of WOT: epsilon = 0.05, lambda1 = 1, lambda2 = 50. Samples with transition rates
@@ -89,15 +91,20 @@ def welch(X, w1, w2):
 
 
 def run_couplings(Z, times, samples, growth=None, max_cells=5000, eps=EPSILON, lam1=LAMBDA1, lam2=LAMBDA2,
-                  seed=0, verb=True, types=None, transitions=None, weight=0.0):
+                  seed=0, verb=True, types=None, transitions=None, weight=0.0, cost_scaling='median', cost_clip=0.9):
     """
     Couplings of every sample between its consecutive timepoints, on the rows of Z. Cells beyond max_cells
     per (sample, time) are left out (velocity by kernel regression). growth: net rate of each cell over the interval
-    that starts at its time. types (indices of the transition grouping) and transitions (TypeTransitions): split of
-    each source type kept close to that of the model of the types (exponent weight / (weight + eps), the cost being
-    in units of its median). Returns a list of dict(sample, t_from, t_to, src, tgt, P) with P dense (len(src) x
-    len(tgt)), total mass 1 (and split, masses: model and realised splits of the types, with a constraint).
+    that starts at its time. Cost: squared distances in units of their scale (cost_scaling 'median' as WOT | 'spread' |
+    'mean' clipped per target at its quantile cost_clip, as ot_cost_scaling and ot_cost_clip of CardamomOT), relative
+    to the nearest source of each target. types (indices of the transition grouping) and transitions (TypeTransitions):
+    split of each source type kept close to that of the model of the types (exponent weight / (weight + eps)).
+    Returns a list of dict(sample, t_from, t_to, src, tgt, P) with P dense (len(src) x len(tgt)), total mass 1 (and
+    split, masses: model and realised splits of the types, with a constraint).
     """
+    from ..inference.trajectory import SCALINGS, _term_scale
+    if cost_scaling not in SCALINGS:
+        raise ValueError(f"cost_scaling must be one of {sorted(SCALINGS)}, not {cost_scaling!r}")
     rng = np.random.default_rng(seed)
     out = []
     for s in np.unique(samples):
@@ -109,8 +116,10 @@ def run_couplings(Z, times, samples, growth=None, max_cells=5000, eps=EPSILON, l
         for t0, t1 in zip(ts[:-1], ts[1:]):
             src, tgt = cells[t0], cells[t1]
             dt = t1 - t0
-            C = sq_dist(Z[src], Z[tgt])
-            C /= max(np.median(C), 1e-12)
+            C = np.ascontiguousarray(sq_dist(Z[src], Z[tgt]), dtype=np.float64)
+            scale = _term_scale(C, SCALINGS[cost_scaling], float(cost_clip), False)  # of the distances (as WOT)
+            C -= C.min(axis=0, keepdims=True)  # relative to the nearest source of each target, as in CardamomOT
+            C /= scale
             a = np.exp(growth[src] * dt) if growth is not None else np.ones(len(src))
             a /= a.sum()
             b = np.ones(len(tgt)) / len(tgt)
@@ -215,11 +224,12 @@ def dense_blocks(blocks):
 
 
 def classical_couplings(A, fit, use_depth, max_cells=5000, seed=0, min_cells=10, verb=True, project=None,
-                        transition_weight=0.0, times_grid=None):
+                        transition_weight=0.0, times_grid=None, cost_scaling='median', cost_clip=0.9):
     """
     Preprocessing and couplings of the classical OT on the cells fit of A (raw counts; obs time, dataset_id,
     proliferation rates): log1p(counts / depth factor if use_depth, else normalize_total), genes expressed
-    in >= min_cells fit cells, PCA (50) fitted on the fit cells. Growth over each interval and transition constraint
+    in >= min_cells fit cells, PCA (50) fitted on the fit cells. Scale of the cost (cost_scaling, cost_clip),
+    growth over each interval and transition constraint
     (transition_rates / TRANSk of the project, weight transition_weight) as in CardamomOT, the rows of the schedules
     on times_grid (timepoints of all the transported cells; default those of fit); without project, growth at the
     net rates of obs. Returns (X log, genes, Z PCA of every cell, blocks with src / tgt = rows of A).
@@ -258,7 +268,8 @@ def classical_couplings(A, fit, use_depth, max_cells=5000, seed=0, min_cells=10,
     mean = np.asarray(X[fit].mean(axis=0)).ravel()
     Z = np.asarray(X @ PCs) - mean @ PCs
     blocks = run_couplings(Z[idx], times[idx], samples[idx], growth, max_cells=max_cells, seed=seed, verb=verb,
-                           types=types, transitions=transitions, weight=float(transition_weight or 0.0))
+                           types=types, transitions=transitions, weight=float(transition_weight or 0.0),
+                           cost_scaling=cost_scaling, cost_clip=cost_clip)
     for blk in blocks:
         blk['src'], blk['tgt'] = idx[blk['src']], idx[blk['tgt']]
     return X, genes, Z, blocks
@@ -302,7 +313,7 @@ def _fate_distance(blocks_a, blocks_b, labels):
 
 
 def trajectory_preservation(A, genes, Z_full, blocks_full, fit, use_depth, max_cells=5000, seed=0, n_random=3,
-                            project=None, transition_weight=0.0):
+                            project=None, transition_weight=0.0, cost_scaling='median', cost_clip=0.9):
     """
     How much a gene set preserves the trajectories of the classical OT on every gene: the same OT (same cells,
     preprocessing and parameters, growth and transition constraint of the project) on the gene set only, compared
@@ -316,7 +327,8 @@ def trajectory_preservation(A, genes, Z_full, blocks_full, fit, use_depth, max_c
 
     def score(gs):
         sub = classical_couplings(A[:, list(gs)], fit, use_depth, max_cells, seed, min_cells=1, verb=False,
-                                  project=project, transition_weight=transition_weight)[3]
+                                  project=project, transition_weight=transition_weight, cost_scaling=cost_scaling,
+                                  cost_clip=cost_clip)[3]
         V = _velocity(Z_full, sub)
         ok = np.isfinite(V).all(axis=1) & np.isfinite(V_full).all(axis=1)
         return (_weighted_cosine(V[ok], V_full[ok]),

@@ -29,18 +29,21 @@ class Embedder:
     standard deviation of X (clipped at +-SCALE_MAX), PCA fitted on X (n_pcs components; none with fewer genes), then
     UMAP (n_neighbors, MIN_DIST), the first 2 principal components, or PHATE. transform applies the scaling and the
     PCA of X, then the embedding: natively for UMAP and PCA, by a kNN extension for PHATE (inverse-distance mean of
-    the coordinates of the k nearest fitted points).
+    the coordinates of the k nearest fitted points). weights: factor of each scaled feature (e.g. blocks of equal total
+    weight for the joint RNA + ATAC model stages), None = 1.
     """
 
-    def __init__(self, method='umap', seed=42, k=10, n_pcs=N_PCS, n_neighbors=N_NEIGHBORS):
+    def __init__(self, method='umap', seed=42, k=10, n_pcs=N_PCS, n_neighbors=N_NEIGHBORS, weights=None):
         self.method, self.seed, self.k = str(method).lower(), seed, k
         self.n_pcs, self.n_neighbors = int(n_pcs), int(n_neighbors)
+        self.weights = None if weights is None else np.asarray(weights, dtype=float)
         if self.method not in EMBEDDING_NAMES:
             raise ValueError(f"embedding_method_visualization must be one of {sorted(EMBEDDING_NAMES)} (got {method!r})")
 
     def _reduce(self, X):
         """Scaled (statistics of the fitted points) and projected on their PCA."""
         Z = np.clip((np.asarray(X, dtype=float) - self.mean_) / self.std_, -SCALE_MAX, SCALE_MAX)
+        Z = Z if self.weights is None else Z * self.weights
         return Z if self.pca_ is None else self.pca_.transform(Z)
 
     def fit(self, X):
@@ -51,8 +54,8 @@ class Embedder:
         n = min(self.n_pcs, len(X) - 1)
         self.pca_ = None
         if X.shape[1] > n:
-            self.pca_ = PCA(n_components=n, random_state=self.seed).fit(
-                np.clip((X - self.mean_) / self.std_, -SCALE_MAX, SCALE_MAX))
+            Z = np.clip((X - self.mean_) / self.std_, -SCALE_MAX, SCALE_MAX)
+            self.pca_ = PCA(n_components=n, random_state=self.seed).fit(Z if self.weights is None else Z * self.weights)
         P = self._reduce(X)
         if self.method == 'umap':
             from umap import UMAP

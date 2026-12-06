@@ -18,6 +18,7 @@ Optional:
 Output files:
     - cardamom/data_prot_simul_KO_*.npy: simulated protein for each perturbation
     - cardamom/data_kon_simul_KO_*.npy: simulated bursting for each perturbation
+    - cardamom/data_mrna_simul_KO_*.npy (simulation_mrnas_direct), data_chrom_simul_KO_*.npy (chromatin, per allele)
 
 KO_OV_Stim_simulate.txt format (see CardamomOT/tools/perturbations.py):
     KO          OV            STIM
@@ -126,7 +127,7 @@ def main(argv):
         model.rna = np.load(os.path.join(p, 'cardamomOT', 'data_rna.npy'))
         model.ratios = prm['ratios']
         model.load_state_rates(os.path.join(p, 'cardamomOT'))  # birth / death of the states (dilution)
-        model.load_prot_factor(os.path.join(p, 'cardamomOT'))  # proteins in the units of the refined network
+        model.load_prot_ref(os.path.join(p, 'cardamomOT'))  # unitary reference proteins of the simulations, if any
         valid_path = os.path.join(p, 'cardamomOT', 'data_traj_valid.npy')  # observed trajectory states
         model.traj_valid = np.load(valid_path) if os.path.exists(valid_path) else None
         model.load_chromatin(os.path.join(p, 'cardamomOT'))  # chromatin regions, if any
@@ -186,18 +187,23 @@ def main(argv):
         basal_clean = basal_clean_samples.mean(axis=0)   # (G_tot,)
 
         # ── Build temporal clean basal, preserving per-sample structure ────────
+        # Only the entries replaced above are rescaled: the others stay those of the WT simulation, bit for bit
         if basal_t_simul_raw.ndim == 3:
             # (T-1, n_samp, G_tot): normalise by *per-sample* static basal
             # so the temporal modulation is correct for each sample.
             temporal_factor = basal_t_simul_raw / (basal_simul_raw[np.newaxis] + EPS)
-            basal_t_clean = basal_clean_samples[np.newaxis] * temporal_factor  # (T-1, n_samp, G_tot)
+            changed = basal_clean_samples != basal_simul_raw   # (n_samp, G_tot)
+            basal_t_clean = basal_t_simul_raw.copy()
+            basal_t_clean[:, changed] = (basal_clean_samples[np.newaxis] * temporal_factor)[:, changed]
             print(f"[simulate_network_KOV] basal_t_simul is 3-D (per-sample); "
                   f"keeping {n_samp} samples for per-sample routing")
         else:
             # (T-1, G_tot): normalise by sample-mean static basal
             basal_mean_orig = basal_simul_raw.mean(axis=0)   # (G_tot,)
             temporal_factor = basal_t_simul_raw / (basal_mean_orig[np.newaxis] + EPS)
-            basal_t_clean = basal_clean[np.newaxis] * temporal_factor     # (T-1, G_tot)
+            changed = basal_clean != basal_mean_orig   # (G_tot,)
+            basal_t_clean = basal_t_simul_raw.copy()
+            basal_t_clean[:, changed] = (basal_clean[np.newaxis] * temporal_factor)[:, changed]
 
         print(f"[simulate_network_KOV] Clean baseline from {n_samp}-sample basal "
               f"(basal_t shape: {basal_t_clean.shape})")
@@ -358,6 +364,13 @@ def main(argv):
             np.save(os.path.join(cardamom_dir, f'data_kon_simul_{label}'), model_combo.kon_theta)
             if model_combo.log_population is not None:
                 np.save(os.path.join(cardamom_dir, f'data_log_population_{label}'), model_combo.log_population)
+            # Explicit mRNA counts (simulation_mrnas_direct) and chromatin per allele, as the WT simulation
+            for name, arr in [('data_mrna_simul', model_combo.mrna_simul), ('data_chrom_simul', model_combo.chrom_simul)]:
+                path = os.path.join(cardamom_dir, f'{name}_{label}.npy')
+                if arr is not None:
+                    np.save(path, arr)
+                elif os.path.exists(path):
+                    os.remove(path)  # output of an earlier run with other options
             print(f"[simulate_network_KOV]   Results saved for condition: {label}")
         except Exception as e:
             print(f"[simulate_network_KOV]   Error simulating condition {idx}: {e}")

@@ -2,10 +2,7 @@
 Free-running fit (no teacher forcing) of the simulation model on the observed mode distributions.
 
 The model of the simulations is integrated from the trajectory states of a starting time over the next intervals
-and compared, at each reached time, with the kon of the observed modes (debiased Sinkhorn on kon, per sample); with
-the mRNA memory (targets_accounting_late_mrna, group 'lag'), the kon of each target at the proteins the lag of its
-class earlier (mean of the memory kernel truncated at the start of the interval), the modes being read on the mRNA,
-which follows the burst frequency with this delay (the lag is that of fit_network: no gradient through d0 = d1 / eps).
+and compared, at each reached time, with the kon of the observed modes (debiased Sinkhorn on kon, per sample).
 Horizon curriculum: windows of 1 interval first (close to the teacher-forced fits), then 2, ... up to the whole
 time course, so that the errors accumulated along the simulations are corrected.
 
@@ -47,13 +44,13 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                      eps_bounds=(1 / 50, 1 / 1.5), epochs=30, lr=1e-2, n_sub=20, batch_size=256, n_rep=2,
                      max_horizon=None, horizon_growth=2.0, n_windows=10, n_cond=1, d1_ref=None, eps_ref=None, only_max_horizon=False,
                      blur=0.05, noise='gamma', scale_p=1.0, seed=0, verb=False, spec=None, support_tol=0.0,
-                     memory_filter=False, mrna_dilution=False, prot_weight=0.0, kon_weight=1.0,
+                     mrna_dilution=False, prot_weight=0.0, kon_weight=1.0,
                      mrna_weight=1.0, free_theta=False, lam_l1=0.0, first_start_only=False,
                      qut_level=None, qut_reps=20, null_epochs=10, sink_scaling=0.9, mode_cost='ce',
                      ce_eps=0.05, init_weight=None, lr_rates=None, lr_decay=1.0, lr_min_frac=1.0, bptt=None,
                      adaptive=False, qut_reps_adaptive=10, null_epochs_adaptive=3, qut_cells=None,
                      null_dev_weights=False, prolif_params=None, prolif_anchor=None, prolif_weight=1.0,
-                     lr_prolif=1e-3, export_states=False):
+                     lr_prolif=1e-3, export_states=False, chrom=None):
     """
     groups: one dict per sample s with
         'X' (T, n, G) trajectory states (starts of the windows; mode 'sde2' also 'M' (T, n, G) normalised mRNA
@@ -65,6 +62,10 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         (optional, as 'targets') the hard modes
         (basins) of the same cells, for the units / weights of null_dev_weights, 'wtargets' (optional, ordinal cost,
         list of T arrays (n_t, 2, G)) their expected warped targets (u1, u2) under the posteriors (soft targets),
+        'gate_Y' (optional, multiome, as 'targets') the gates of the observed cells: 'targets', 'wtargets' and 'hard'
+        are then targets of sigma (gated_targets) and each gate weighs the cost of its cell, gate x C(sigma, u)
+        ('hard_gate' those of the hard modes; the simulated sigma ungated), the gates following their targets in the
+        permutations of the QUT,
         'k_lo', 'k_hi', 'k1' (G,),
         'stim' (T - 1, ns) stimulus of each interval, 'stim0' (ns,) stimulus at the first observed time, 'idx' index of its basal / network rows, 'cond' index of its
         kinetics (network condition, 0 .. n_cond - 1: d1, eps and scale per condition),
@@ -77,12 +78,9 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         start of each interval only and kept over it, added to those of 'prolif' (rates of the nearest
         trajectory states without the MLP; effects of the stimulus with an MLP of the natural rates); kon at the
         stimulus of the time of the start states ('stim_own' (T, ns), as their observed modes) for the window starts,
-        then the kon compared with the observed modes at the end of the previous interval (lagged, memory filter),
-        'lag' (optional, (T - 1, K) hours per interval and class of targets) and 'lag_w' ((K, G) one-hot class of
-        each gene): the observed modes of a target are compared with its kon at the proteins the lag of its class
-        before each reached time (integration step nearest to it, the start of the interval at most).
+        then the kon compared with the observed modes at the end of the previous interval.
     theta (G, G) or (S, G, G), basal (S, G): starting network (support |theta| > support_tol and signs kept,
-    the other entries set to 0; the basal a starting value only, without rappel; lam_theta: anchor of theta to it,
+    the other entries set to 0; the self-regulations learned as the other entries of the support; the basal a starting value only, without rappel; lam_theta: anchor of theta to it,
     relative L2 sum (theta - theta_start)^2 / sum theta_start^2 on its support, with the L1);
     d1, eps, scale (T - 1, G): starting rates (rappel lam_rates on the logs towards d1_ref, eps_ref, default the
     starting values, and towards a scale of 1); only_max_horizon: no curriculum, windows of the whole time
@@ -92,10 +90,8 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
     to max_horizon (1: every horizon); n_windows: window starts drawn at each
     step (None: all; the cost of a step grows as n_windows x horizon instead of T^2), integrated together in one
     batch; scale_p: protein level of a kon of 1 (scale_proteins, also for the normalised mRNA); spec: families of the
-    GRN sigma (sigma.py, model_learning_grn), None = logistic. memory_filter: the observed modes are compared with
-    the kon read on the mRNA, Kb' = d0 (kon - Kb) at the d0 = d1 / eps of the model, carried along the windows from
-    the kon of the start states (groups 'K0' (T, n, G)), instead of the lagged proteins. mrna_dilution: the mRNA
-    ('sde2' and the memory filter) relaxes at d0 + b, the bursts at rate kon k1 (d0 + b) (same levels), d0 = d1 / eps
+    GRN sigma (sigma.py, model_learning_grn), None = logistic. mrna_dilution: the mRNA
+    ('sde2') relaxes at d0 + b, the bursts at rate kon k1 (d0 + b) (same levels), d0 = d1 / eps
     staying a pure decay rate. prot_weight > 0: + prot_weight x debiased Sinkhorn, at the last time of each window,
     between the simulated proteins and the trajectory states 'X' of that time (reference proteins: reconstructed by
     fit_network, unitary for the ODE, or observed), per gene in units of their standard deviation. kon_weight,
@@ -148,6 +144,25 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
     dict(gi (group), t (time index), P (n, G) simulated proteins, kon (n, G) their targets, the observed kon
     transported on them by the plan of the comparison (barycentric projection; initial states: the modes of their own
     cells), w (n,) branching weights (sum 1)).
+    chrom (multiome, None: none): the chromatin regions of the cells, dict 'w' (G, R) weights of the regions of each
+    gene (gate of gene g = sum_r w_gr c_r for the genes with regions, 1 otherwise), 'theta' (G, R) regulators x
+    regions, 'basal' (R,), 'kbar' (R,) speeds, 'spec' (sigma.chrom_spec or None), 'fit' (R,) regions of the chromatin
+    network (the others keep their state), 'flat' (R,) regions without variability (basal fixed, no regulators),
+    'learn_theta' (bool: theta on its support with its signs, and the basal, learned), 'hold' (optional bool: theta,
+    basal, speeds and scales all fixed, the chromatin only gating and scored), 'own' (optional (R,): columns
+    of the genes of each region, their self-regulations, the anchor, always held at their starting values), 'kbar_ref' (optional (R,):
+    reference of the rappel of the speeds, default the starting ones), 'weight' (weight of the chromatin
+    term, relative to the spread of the mode term at the start); per group 'C0' (T, n, R) open probability of the
+    trajectory states, 'chrom_L' list of T arrays
+    (n_t, R, 2) likelihoods of the fragments of the observed cells (same rows as 'targets') closed / open. Every
+    simulated cell carries a binary state c_r per region, drawn at the start of its window from C0 and jumping at each
+    step with the exact transition of the mirror rates (open fraction sigma(Z_c(P)), speed kbar_r of the interval;
+    kbar per interval with temporal, always learned with the rappel lam_rates to the starting one; scale of Z_c per
+    region and interval with learn_scale), the gate c x sigma of the burst frequency; and its open probability p_r,
+    mean of c_r given the start of the window and the protein path (eq. of the mean of the note: dp = kbar (sigma -
+    p)), compared with the fragments of the observed cells by the exact marginal -sum_r log((1 - p) L0 + p L1), added
+    to the ground cost of the mode term (same plan). history['chrom']: theta (G, R), basal (R,), kbar (T - 1, R), scale
+    (T - 1, R), factor of the chromatin term.
     Returns (theta, basal, d1, eps, scale (n_cond, T - 1, G), history).
     """
     seed = 0 if seed is None else int(seed)  # no model seed: fixed draws
@@ -163,7 +178,8 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
     # Support: |theta| > support_tol (residues of the smoothed L1 and of the averaged fits are absent edges)
     theta0 = np.asarray(theta, dtype=float)
     theta0 = np.where(np.abs(theta0) > support_tol, theta0, 0.0)
-    mask = torch.tensor(np.ones_like(theta0) if free_theta else theta0 != 0, dtype=f64)
+    # Learned entries: the support with its signs (self-regulations included), every entry from scratch
+    mask = torch.tensor(np.ones_like(theta0, dtype=bool) if free_theta else theta0 != 0, dtype=f64)
     sgn = torch.tensor(np.sign(theta0), dtype=f64)
     th = torch.tensor(theta0 if free_theta else np.abs(theta0), dtype=f64, requires_grad=learn_theta)
     ba = torch.tensor(np.asarray(basal, dtype=float), dtype=f64, requires_grad=learn_theta)
@@ -184,6 +200,53 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         ref[3] = log_par(eps_ref, *eps_bounds, False)
     ref[4] = torch.zeros_like(ls)  # scale rappel towards 1
 
+    # Chromatin (multiome): regulators of the regions on their support with their signs, basals, speeds and scales
+    ch = chrom
+    if mode_cost == 'euclidean' and any(g.get('gate_Y') is not None for g in groups):
+        raise ValueError("fit_free_running with gated targets (multiome): mode_cost 'ce' or 'ordinal'")
+    if ch is not None:
+        if mode_cost == 'euclidean':
+            raise ValueError("fit_free_running with chromatin: mode_cost 'ce' or 'ordinal' (joint transport cost)")
+        Rc = np.asarray(ch['theta']).shape[1]
+        cfit = np.asarray(ch['fit'], dtype=bool)
+        cflat = np.asarray(ch.get('flat', np.zeros(Rc, bool)), dtype=bool)
+        hold_c = bool(ch.get('hold', False))  # chromatin network fixed: gates and dynamics only
+        c_learn = bool(learn_theta and ch.get('learn_theta', True)) and not hold_c
+        thc0 = np.where(cfit[None, :] & ~cflat[None, :], np.asarray(ch['theta'], dtype=float), 0.0)
+        selfc = np.zeros_like(thc0, dtype=bool)  # self-regulations of the regions: the anchor, held
+        if ch.get('own') is not None:  # columns of the genes of each region (several for a shared region)
+            for r, own_r in enumerate(ch['own']):
+                own_r = np.atleast_1d(np.asarray(own_r, dtype=int))
+                selfc[own_r[(own_r >= 0) & (own_r < G)], r] = True
+        selfc_t = torch.tensor(np.where(selfc, thc0, 0.0), dtype=f64)
+        mask_c = torch.tensor((thc0 != 0) & ~selfc, dtype=f64)
+        sgn_c = torch.tensor(np.sign(thc0), dtype=f64)
+        thc = torch.tensor(np.abs(thc0), dtype=f64, requires_grad=c_learn and bool(mask_c.any()))
+        bmask_c = torch.tensor(cfit & ~cflat)
+        bac = torch.tensor(np.nan_to_num(np.asarray(ch['basal'], dtype=float)), dtype=f64,
+                           requires_grad=c_learn and bool(bmask_c.any()))
+        k_c = np.where(cfit, np.nan_to_num(np.asarray(ch['kbar'], dtype=float), nan=1.0), 1.0)
+        lkc = torch.tensor(np.tile(np.log(np.maximum(k_c, 1e-8)), (T1 if temporal else 1, 1)), dtype=f64,
+                           requires_grad=bool(cfit.any()) and not hold_c)
+        lsc = torch.zeros((T1 if temporal else 1, Rc), dtype=f64,
+                          requires_grad=bool(learn_scale and not free_theta and np.any(thc0)) and not hold_c)
+        ref_c = [p.detach().clone() for p in (thc, bac, lkc)]
+        if ch.get('kbar_ref') is not None:  # rappel of the speeds to a fixed reference instead of the starting ones
+            ref_c[2] = torch.tensor(np.tile(np.log(np.maximum(np.asarray(ch['kbar_ref'], dtype=float), 1e-8)),
+                                            (lkc.shape[0], 1)), dtype=f64)
+        cfit_t = torch.tensor(cfit, dtype=f64)
+        Wg = torch.tensor(np.asarray(ch['w'], dtype=float), dtype=f64)                  # (G, R)
+        gated = torch.tensor(np.asarray(ch['w'], dtype=float).sum(axis=1) > 0)          # (G,)
+        g0_t = torch.tensor(np.zeros(len(ch['w'])) if ch.get('g0') is None else np.asarray(ch['g0'], dtype=float),
+                            dtype=f64)                                                   # (G,) gate offsets
+        spec_c = ch.get('spec')
+        # Regions grouped by their opening function (phi, m): one feature map per group
+        fam_c = {}
+        for r in range(Rc):
+            key = (0, 0.0) if spec_c is None else (int(spec_c[r, 0]), float(spec_c[r, 2]))
+            fam_c.setdefault(key, []).append(r)
+        c_factor = [None]  # scale of the chromatin term, fixed at its first evaluation
+
     if prot_weight > 0:  # per-gene units of the protein distances (reference states at the observed times)
         allp = np.concatenate([g['X'][t][:, ns:] for g in groups for t in np.flatnonzero(g['start_ok'])])
         sdp = torch.tensor(np.maximum(allp.std(axis=0), 0.05 * scale_p), dtype=f64)
@@ -192,8 +255,7 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
     # Annealing close to convergence: with geomloss's default (0.5) the gradients are biased, up to their sign
     sink = SamplesLoss('sinkhorn', p=2, blur=blur, scaling=sink_scaling, debias=True, backend=SINKHORN_BACKEND)
     tens = [dict(k_lo=torch.tensor(g['k_lo'], dtype=f64), k_hi=torch.tensor(g['k_hi'], dtype=f64),
-                 k1=torch.tensor(np.maximum(g['k1'], 1e-8), dtype=f64),
-                 lag_w=None if g.get('lag') is None else torch.tensor(np.asarray(g['lag_w'], dtype=float)))
+                 k1=torch.tensor(np.maximum(g['k1'], 1e-8), dtype=f64))
             for g in groups]
 
     def units(gi, g, mrna=False):
@@ -223,8 +285,9 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         i = tw if temporal else np.zeros_like(tw)
         return (torch.exp(ld[c, i]), torch.exp(le[c, i].clamp(le_lo, le_hi)), torch.exp(ls[c, i].clamp(ls_lo, ls_hi)))
 
-    def kon_of(P, gi, s):
-        """kon (W, n, G) of the states P (W, n, G) of group gi, scale of theta s (W, G) of each window."""
+    def kon_of(P, gi, s, gate=None):
+        """kon (W, n, G) of the states P (W, n, G) of group gi, scale of theta s (W, G) of each window; gate (W, n, G):
+        gated burst frequency k_lo + (k_hi - k_lo) gate sigma (multiome)."""
         g, c = groups[gi], tens[gi]
         sig = sigma_torch(P, theta_of(g['idx']), ba[g['idx']], s, spec, all_edges=free_theta or 'Z' in nctx)
         cols = nctx.get('cols')
@@ -233,15 +296,42 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
             M = torch.zeros((P.shape[0], 1, G), dtype=f64)
             M[np.arange(P.shape[0]), 0, cols] = 1.0
             sig = sig * (1 - M) + sig0 * M
+        if gate is not None:
+            sig = gate * sig
         return c['k_lo'] + (c['k_hi'] - c['k_lo']) * sig
 
-    def kon_read(P_obs, gi, s):
-        """kon (W, n, G) compared with the observed modes: at the proteins P_obs (W, n, G), or with the mRNA memory
-        P_obs (K, W, n, G) at the lagged node of the class of each target."""
-        lw = tens[gi]['lag_w']
-        if lw is None:
-            return kon_of(P_obs, gi, s)
-        return sum(lw[k] * kon_of(P_obs[k], gi, s) for k in range(lw.shape[0]))
+    def chrom_feat(P, phi, m):
+        """Torch mirror of sigma.chrom_features: phi of the regulator levels P (W, n, G)."""
+        if phi == 0:
+            return P
+        Gs = P.shape[-1]
+        kap, pb, thr = (torch.tensor(spec_c[-Gs:, k], dtype=f64) for k in range(3))
+        Pp = torch.relu(P)
+        if phi == 1:
+            return pb * torch.log1p(Pp / kap) / torch.log1p(pb / kap)
+        h_ = lambda x: x ** m / (1 + x ** m)
+        return pb * h_(Pp / thr) / h_(pb / thr)
+
+    def chrom_sigma(P, tw):
+        """Open fraction sigma(Z_c) (W, n, R) of the regions at the states P (W, n, G), scale of the intervals tw."""
+        i = tw if temporal else np.zeros_like(tw)
+        sc = torch.exp(lsc[i].clamp(ls_lo, ls_hi))                                       # (W, R)
+        th_c = sgn_c * torch.relu(thc) * mask_c + selfc_t
+        b_c = torch.where(bmask_c, bac, bac.detach())
+        z = torch.zeros(P.shape[:2] + (Rc,), dtype=f64)
+        for (phi, m), rs in fam_c.items():
+            rs_t = torch.tensor(rs)
+            z = z.index_add(-1, rs_t, torch.einsum('wng,gr->wnr', chrom_feat(P, phi, m), th_c[:, rs_t]))
+        return torch.sigmoid(sc[:, None, :] * (b_c + z))
+
+    def chrom_speed(tw):
+        """Speeds kbar (W, R) of the intervals tw (0 for the regions out of the chromatin network)."""
+        i = tw if temporal else np.zeros_like(tw)
+        return torch.exp(lkc[i]) * cfit_t
+
+    def gate_of(C):
+        """Gates (W, n, G) of the chromatin states C (W, n, R): g0 + sum_r w c_r."""
+        return torch.where(gated, g0_t + torch.einsum('wnr,gr->wng', C, Wg), torch.ones((), dtype=f64))
 
     def bursts(rate, size, h):
         """Bursts over a step h: Gamma increments with the mean (rate h size) and variance (2 rate h size^2) of the
@@ -251,17 +341,16 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         conc = torch.clamp(rate * h / 2, min=1e-6)
         return torch.distributions.Gamma(conc, 1.0 / (2 * size)).rsample()
 
-    def run_interval(P, Mn, gi, tw, sl, Kb=None, Km=None):
+    def run_interval(P, Mn, gi, tw, sl, Km=None, cs=None):
         """Integration of the windows over their intervals [times[tw], times[tw + 1]] (n_sub steps each, exact
         relaxation over a step); P, Mn (W, n, G), sl (W, n) trajectory slots of the cells. Birth rate of the dilution
         and net rate of the branching: the proliferation MLP ('prolif', torch, differentiable in its parameters, inputs
         the current states detached) at every step, the net rate b - delta integrated along the steps (trapezoids),
-        plus the rates of the nearest trajectory states ('nearest', constant over the interval). Kb (W, n, G) given
-        (memory_filter): kon read on the mRNA, relaxed towards kon at the d0 = d1 / eps of the model. Km (W, n, G): kon
+        plus the rates of the nearest trajectory states ('nearest', constant over the interval). Km (W, n, G): kon
         of the start states matched with the trajectory states ('nearest'; default the kon of P at the stimulus of the
-        interval). Returns (P, Mn, s, increment of the log-weights (W, n) (tensor), proteins compared with the observed
-        modes: P without lag, else the proteins (K, W, n, G) the lag of each class before the end of each interval,
-        Kb)."""
+        interval). cs (multiome): dict of the binary chromatin states 'C' and open probabilities 'Pc' (W, n, R), updated
+        in place over the steps (exact transitions of the mirror rates at the states of each step). Returns (P, Mn, s,
+        increment of the log-weights (W, n) (tensor), proteins compared with the observed modes (P))."""
         g = groups[gi]
         W = P.shape[0]
         d, e, s = rates_of(tw, g.get('cond', 0))
@@ -273,7 +362,7 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         dil = br = False
         if g.get('nearest') is not None:  # rates of the nearest trajectory states, constant over the interval
             Pn = P.detach().numpy()
-            kn = (kon_of(P, gi, s) if Km is None else Km).detach().numpy()
+            kn = (kon_of(P, gi, s, None if cs is None else gate_of(cs['C'])) if Km is None else Km).detach().numpy()
             out = [g['nearest'](Pn[w], kn[w], tw[w], sl[w]) for w in range(W)]
             if out[0][0] is not None:
                 b_const, dil = torch.tensor(np.stack([np.asarray(o[0], float) for o in out]), dtype=f64), True
@@ -293,15 +382,16 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         dlogw = torch.zeros(P.shape[:2], dtype=f64)
         zero_b = torch.zeros(P.shape[:2], dtype=f64)
         keep = gmask.bool()
-        lag = g.get('lag') if Kb is None else None
-        hist = [P] if lag is not None else None  # states at the steps, for the lagged comparison
+        k_c = None if cs is None else chrom_speed(tw)[:, None, :]  # (W, 1, R)
         for k in range(n_sub):
-            kon = kon_of(P, gi, s)
-            if Kb is not None and not mrna_dilution:  # mean mRNA (kon units) given the kon path: memory kernel of d0
-                Kb = kon + (Kb - kon) * torch.exp(-(d / e) * h)
+            gate_k = None if cs is None else gate_of(cs['C'])
+            kon = kon_of(P, gi, s, gate_k)
+            if cs is not None:  # chromatin over the step at the states of its start: exact mirror-rate transitions
+                sc_ = chrom_sigma(P, tw)
+                e_c = torch.exp(-k_c * h)
+                cs['Pc'] = sc_ + (cs['Pc'] - sc_) * e_c
+                cs['C'] = torch.bernoulli((sc_ + (cs['C'] - sc_) * e_c).detach().clamp(0.0, 1.0))
             b = torch.clamp(b_cur, min=0.0) if dil else zero_b
-            if Kb is not None and mrna_dilution:  # memory kernel of d0 + b (current birth rate)
-                Kb = kon + (Kb - kon) * torch.exp(-(d / e + b[..., None]) * h)
             dp = d + b[..., None]                     # protein decay with dilution
             decay_p = torch.exp(-dp * h)
             # Protein synthesis factor of growing cells (scalar 1 without: same graph, bit-identical gradients)
@@ -317,23 +407,20 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
             else:
                 P_new = P * decay_p + d * gk * scale_p * kon * (1 - decay_p) / dp
             P = torch.relu(torch.where(keep, P_new, P))
-            if hist is not None:
-                hist.append(P)
             if pf is not None or br:
                 b_new, R_new = cell_rates(P)
                 if br:  # branching: weights exp(int R) along the steps
                     dlogw = dlogw + 0.5 * (R_cur + R_new) * h[..., 0]
                 b_cur, R_cur = b_new, R_new
-        if hist is None:
-            return P, Mn, s, dlogw, P, Kb
-        k_lag = np.clip(np.rint(np.asarray(lag)[tw] / h_np[:, None]).astype(int), 0, n_sub)  # (W, K) steps
-        P_lag = torch.stack([torch.stack([hist[n_sub - k_lag[w, k]][w] for w in range(W)])
-                             for k in range(k_lag.shape[1])])
-        return P, Mn, s, dlogw, P_lag, Kb
+        return P, Mn, s, dlogw, P
 
     def kon_targets(g, t, i):
         """Observed kon (len(i), G - ns) of the cells i at time t."""
         return g['targets'][t][i][:, ns:]
+
+    def target_gates(g, t, i):
+        """Gates (len(i), G - ns) of the observed cells i at time t ('gate_Y', multiome), None without."""
+        return None if g.get('gate_Y') is None else np.asarray(g['gate_Y'][t][i], dtype=float)[:, ns:]
 
     def warped_targets(g, t, i):
         """Expected warped targets (len(i), 2, G - ns) of the ordinal cost of the cells i at time t ('wtargets'),
@@ -341,18 +428,19 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         return None if mode_cost != 'ordinal' or g.get('wtargets') is None else g['wtargets'][t][i][..., ns:]
 
     def init_targets(gi, g):
-        """Initial states paired with their cells (slots 'valid0' at the first observed time) and their sigmoid targets
+        """Initial states paired with their cells (slots 'valid0' at the first observed time), their sigmoid targets
         tau (n0, G - ns): position of their mode between the lowest and highest ones; ordinal cost with 'wtargets',
-        their expected warped targets (n0, 2, G - ns)."""
+        their expected warped targets (n0, 2, G - ns); and the gates of their cells (n0, G - ns) or None."""
         t_f = obs_t[gi][0]
         sl = np.flatnonzero(g['valid0']) if g.get('valid0') is not None else np.arange(len(g['targets'][t_f]))
         rows = g['init_idx'] if g.get('init_idx') is not None else slice(None)
+        gates = target_gates(g, t_f, rows)
         wt = warped_targets(g, t_f, rows)
         if wt is not None:
-            return sl, np.array(wt, dtype=float)
+            return sl, np.array(wt, dtype=float), gates
         lo, hi = g['k_lo'][ns:], g['k_hi'][ns:]
         pos = lambda k: np.clip((k - lo) / np.maximum(hi - lo, 1e-12), 0.0, 1.0)
-        return sl, pos(g['targets'][t_f][rows][:, ns:])
+        return sl, pos(g['targets'][t_f][rows][:, ns:]), gates
 
     def init_term(gi, g, full, copies=None):
         """Initial states (stimulus 'stim0') against the modes of their own cells, with the ground cost of the modes
@@ -362,7 +450,7 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         observed kon; geomloss cost of p = 2).
         copies: every column from the null copies (D, b), each against the targets of its own copy (sum of the
         initial terms of the copies)."""
-        sl, tau = g['tau0'] if g.get('tau0') is not None else init_tg[gi]
+        sl, tau, gates0 = g['tau0'] if g.get('tau0') is not None else init_tg[gi]
         if copies is not None and g.get('copy_draws') is not None:
             tau = tau.copy()
             for c, j in enumerate(copies):
@@ -386,6 +474,8 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         for sg, tg, wk in warped(gi, sig, (tg_[:, 0], tg_[:, 1]) if tg_.ndim == 3 else tg_):
             sg = sg.clamp(1e-6, 1 - 1e-6)
             ce = ce + wk * -(tg * torch.log(sg) + (1 - tg) * torch.log(1 - sg))
+        if gates0 is not None:  # multiome: the gates of their cells weigh the cost
+            ce = ce * torch.tensor(gates0[i0], dtype=f64)
         return (ce * mode_weights(gi, g)).sum(-1).mean()
 
     # Ordinal cost: the two warps of each group (ordinal_params of its central modes, identity for the cross-entropy)
@@ -431,17 +521,30 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
             f = -e * torch.logsumexp((g_[:, None, :] - Cd) / e + lb[:, None, :], dim=2)
         return torch.exp((f[:, :, None] + g_[:, None, :] - Cd) / e + la[:, :, None] + lb[:, None, :]), f
 
-    def ot_ce(a, sig, b, tau, gw, gi=0, plan=False):
+    def ot_ce(a, sig, b, tau, gw, gi=0, plan=False, C_extra=None, gt=None):
         """Entropic OT (B batches) between sigma (B, N, Gt) of weights a (B, N) and targets tau (B, M, Gt) of weights
         b (B, M), ground cost the weighted network cost (cross-entropy, or the ordinal cost: sum of the cross-entropies
         of the two warps of group gi, both linear in their targets; gw (Gt,), mode_weights); value <pi, C>, gradient
         pi in C and the dual potential f in the weights a (envelope of the entropic OT: the branching weights); plan:
-        the optimal plan pi (B, N, M) instead."""
+        the optimal plan pi (B, N, M) instead. C_extra (B, N, M): chromatin cost, added at the scale c_factor (fixed at its
+        first evaluation: weight x the ratio of the spreads over the sources of the mode and chromatin costs). gt (B, M,
+        Gt) (multiome): gates of the targets, weights of their costs (tau targets of sigma)."""
         C = 0.0
         for sg, tg, wk in warped(gi, sig, tau):
-            w_ = gw * wk
+            w_ = gw * wk if gt is None else gw * wk * gt
             ls, l1s = torch.log(sg.clamp(1e-6, 1 - 1e-6)), torch.log1p(-sg.clamp(1e-6, 1 - 1e-6))
             C = C - (ls @ (w_ * tg).transpose(1, 2) + l1s @ (w_ * (1 - tg)).transpose(1, 2))  # (B, N, M)
+        if C_extra is not None:
+            fac = c_factor[0]
+            if fac is None:
+                with torch.no_grad():
+                    spread = lambda X: float(torch.median(torch.quantile(X, 0.9, dim=1) - torch.quantile(X, 0.1, dim=1)))
+                    s_net = spread(C) if torch.is_tensor(C) else 0.0
+                    # network term flat over the sources (null network of the QUT): scale 1, not fixed yet
+                    fac = float(ch.get('weight', 1.0)) * (s_net if s_net > 1e-12 else 1.0) / max(spread(C_extra), 1e-12)
+                    if s_net > 1e-12:
+                        c_factor[0] = fac
+            C = C + fac * C_extra
         la, lb = torch.log(a.clamp(min=1e-300)), torch.log(b)
         with torch.no_grad():
             pi, f = entropic_plan(la, lb, C.detach(), ce_eps)
@@ -463,7 +566,9 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
             taus = np.clip((np.concatenate([a for a in hard if a is not None and len(a)])[:, ns:] - g['k_lo'][ns:])
                            / span, 0.0, 1.0)
             mid = np.where(ordp[gi]['has'], ordp[gi]['np'][0], -1.0)
-            w_dev.append(1.0 / null_deviance(taus, cost_code(mode_cost), mid))
+            hg = g.get('hard_gate') if g.get('hard') is not None else g.get('gate_Y')
+            w_g = None if hg is None else np.concatenate([a for a in hg if a is not None and len(a)])[:, ns:]
+            w_dev.append(1.0 / null_deviance(taus, cost_code(mode_cost), mid, w_g))
             sd_k.append(torch.tensor(span * np.maximum(taus.std(axis=0), NULL_DEV_SD), dtype=f64))
             if mode == 'sde2':
                 mt = np.concatenate([m for m in g['M_targets'] if m is not None and len(m)])[:, ns:]
@@ -522,26 +627,29 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                 (lambda w: dict(g, **g['copy_draws'][cidx[w]]))
             P = torch.tensor(g['X'][a_ok[:, None], slots], dtype=f64)
             Mn = torch.tensor(g['M'][a_ok[:, None], slots], dtype=f64) if mode == 'sde2' else None
-            # kon read on the mRNA (memory_filter): from the kon of the start states
-            Kb = torch.tensor(g['K0'][a_ok[:, None], slots], dtype=f64) if memory_filter else None
             # Log weights of the starts (observed population: 1 / multiplicity of the real cell of each state)
             logw = torch.tensor(np.zeros(slots.shape) if g.get('w0') is None
                                 else np.asarray(g['w0'])[a_ok[:, None], slots], dtype=f64)
             stim = torch.tensor(g['stim'], dtype=f64)
+            cs = None
+            if ch is not None:  # chromatin of the starts: binary states drawn from their open probabilities
+                C0 = torch.tensor(g['C0'][a_ok[:, None], slots], dtype=f64)
+                cs = dict(C=torch.bernoulli(C0), Pc=C0)
             Km = None  # kon of the start states matched with the trajectory states (nearest states)
             if g.get('nearest') is not None:
-                with torch.no_grad():  # at the stimulus of their time (their observed modes); read on the mRNA
+                with torch.no_grad():  # at the stimulus of their time (their observed modes)
                     P0 = P.clone()
                     P0[..., :ns] = torch.tensor(g['stim_own'][a_ok], dtype=f64)[:, None, :]
-                    Km = Kb.clone() if Kb is not None else kon_of(P0, gi, rates_of(a_ok, g.get('cond', 0))[2])
+                    Km = kon_of(P0, gi, rates_of(a_ok, g.get('cond', 0))[2], None if cs is None else gate_of(cs['C']))
             for k in range(int(L.max())):
                 if np.any(L <= k):  # finished windows leave the batch
                     keep = L > k
                     kt = torch.from_numpy(keep)
                     P, slots, logw, a_ok, L = P[kt], slots[keep], logw[kt], a_ok[keep], L[keep]
                     Mn = None if Mn is None else Mn[kt]
-                    Kb = None if Kb is None else Kb[kt]
                     Km = None if Km is None else Km[kt]
+                    if cs is not None:
+                        cs = {k_: v_[kt] for k_, v_ in cs.items()}
                     W = len(a_ok)
                     if cidx is not None:
                         cidx = cidx[keep]
@@ -550,17 +658,18 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                 if bptt is not None and k > 0 and k % int(bptt) == 0:  # truncated backpropagation: states detached
                     P = P.detach()
                     Mn = None if Mn is None else Mn.detach()
-                    Kb = None if Kb is None else Kb.detach()
+                    if cs is not None:
+                        cs['Pc'] = cs['Pc'].detach()
                 P = P.clone()
                 P[..., :ns] = stim[tw][:, None, :]
-                P, Mn, s, dlogw, P_obs, Kb = run_interval(P, Mn, gi, tw, slots, Kb, Km)
+                P, Mn, s, dlogw, P_obs = run_interval(P, Mn, gi, tw, slots, Km, cs)
                 P = P.clone()
                 P[..., :ns] = stim[tw][:, None, :]
                 P_obs = P_obs.clone()
                 P_obs[..., :ns] = stim[tw][:, None, :]
                 if Km is not None:  # kon at the end of the interval, as compared with its observed modes (own stimulus)
                     with torch.no_grad():
-                        Km = Kb.clone() if Kb is not None else kon_read(P_obs, gi, s)
+                        Km = kon_of(P_obs, gi, s, None if cs is None else gate_of(cs['C']))
                 logw = logw + dlogw
                 obs = [w for w in range(W) if g['targets'][tw[w] + 1] is not None and len(g['targets'][tw[w] + 1])]
                 if not obs:
@@ -576,11 +685,17 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                 wts = torch.softmax(logw[obs], dim=1)
                 wv = torch.tensor([w_time[tw[w] + 1] for w in obs], dtype=f64)  # edge-effect weights
                 u = torch.full((len(obs), M), 1.0 / M, dtype=f64)
-                if Kb is not None:
-                    kon_c = Kb[obs][..., ns:]
-                else:
-                    P_sel = P_obs[obs] if tens[gi]['lag_w'] is None else P_obs[:, obs]
-                    kon_c = kon_read(P_sel, gi, s[obs])[..., ns:]
+                gY = None if g.get('gate_Y') is None else torch.tensor(
+                    np.stack([target_gates(gv(w), tw[w] + 1, i) for w, i in zip(obs, sel)]), dtype=f64)
+                # multiome (gY): sigma ungated, the gates of the targets weigh the costs
+                kon_c = kon_of(P_obs[obs], gi, s[obs], None if (cs is None or gY is not None)
+                               else gate_of(cs['C'][obs]))[..., ns:]
+                Cx = None
+                if cs is not None and cfit.any():  # chromatin: -sum_r log((1 - p) L0 + p L1) of the fragments of the observed cells
+                    Lc = torch.tensor(np.stack([g['chrom_L'][tw[w] + 1][i] for w, i in zip(obs, sel)]), dtype=f64)
+                    pc = cs['Pc'][obs][:, :, None, :]                                          # (B, N, 1, R)
+                    Cx = -torch.log(((1 - pc) * Lc[:, None, :, :, 0] + pc * Lc[:, None, :, :, 1]).clamp(min=1e-300)).sum(-1)
+                    Cx = Cx - Cx.detach().min(dim=1, keepdim=True)[0]  # relative to the best source (same gradients)
                 if w_term['kon'] > 0 and mode_cost != 'euclidean':  # continuous sigma against the positions of the modes
                     lo, hi = tens[gi]['k_lo'][ns:], tens[gi]['k_hi'][ns:]
                     span = torch.clamp(hi - lo, min=1e-12)
@@ -590,7 +705,8 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                         TW = torch.tensor(np.stack([warped_targets(gv(w), tw[w] + 1, i) for w, i in zip(obs, sel)]),
                                           dtype=f64)
                         tau = (TW[:, :, 0], TW[:, :, 1])
-                    loss = loss + w_term['kon'] * (wv * ot_ce(wts, sig, u, tau, mode_weights(gi, g), gi)).sum()
+                    loss = loss + w_term['kon'] * (wv * ot_ce(wts, sig, u, tau, mode_weights(gi, g), gi, C_extra=Cx,
+                                                              gt=gY)).sum()
                 elif w_term['kon'] > 0:
                     # Genes of the group's condition only (select_genes_per_condition): the others are not compared
                     gk = units(gi, g)
@@ -616,17 +732,26 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                         span = torch.clamp(hi - lo, min=1e-12)
                         if mode_cost != 'euclidean':
                             pi = ot_ce(wts, ((kon_c - lo) / span).clamp(0.0, 1.0), u,
-                                       ((Y - lo) / span).clamp(0.0, 1.0), mode_weights(gi, g), gi, plan=True)
+                                       ((Y - lo) / span).clamp(0.0, 1.0), mode_weights(gi, g), gi, plan=True,
+                                       C_extra=Cx, gt=gY)
                         else:
                             gk = units(gi, g)
                             Cd = 0.5 * (((kon_c[:, :, None, :] - Y[:, None, :, :]) / gk) ** 2).sum(-1)
                             pi = entropic_plan(torch.log(wts.clamp(min=1e-300)), torch.log(u), Cd, blur ** 2)[0]
-                        bary = (pi @ Y) / pi.sum(-1, keepdim=True).clamp(min=1e-300)
+                        norm = pi.sum(-1, keepdim=True).clamp(min=1e-300)
+                        # Multiome: RNA levels (u g) and gates transported, as the network targets of the states
+                        Yv = Y if gY is None else lo + ((Y - lo) / span).clamp(0.0, 1.0) * gY * span
+                        bary = (pi @ Yv) / norm
+                        bary_g = None if gY is None else (pi @ gY) / norm
                     for j, w in enumerate(obs):
                         kon_full = np.zeros((bary.shape[1], G))
                         kon_full[:, ns:] = bary[j].numpy()
-                        collect.append(dict(gi=gi, t=int(tw[w] + 1), P=P[w].detach().numpy().copy(), kon=kon_full,
-                                            w=wts[j].detach().numpy().copy()))
+                        e_ = dict(gi=gi, t=int(tw[w] + 1), P=P[w].detach().numpy().copy(), kon=kon_full,
+                                  w=wts[j].detach().numpy().copy())
+                        if bary_g is not None:
+                            e_['gate'] = np.ones((bary.shape[1], G))
+                            e_['gate'][:, ns:] = bary_g[j].numpy()
+                        collect.append(e_)
                 n_terms += float(wv.sum()) / C
         nctx['cols'] = None
         return loss / max(n_terms, 1)
@@ -639,6 +764,14 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         for par, r_, on in ((ld, ld_r, learn_d), (le, le_r, learn_eps), (ls, ls_r, ls.requires_grad)):
             if on:
                 p = p + lam_rates * ((par - r_)[..., ns:] ** 2).mean()
+        if ch is not None:  # chromatin: anchor of theta_c, rappel of the speeds to the starting ones and scales to 1
+            thc_r, _, lkc_r = ref_c
+            if thc.requires_grad and lam_theta > 0:
+                p = p + lam_theta * ((thc - thc_r) ** 2 * mask_c).sum() / ((thc_r ** 2 * mask_c).sum() + 1e-12)
+            if cfit.any():
+                p = p + lam_rates * (((lkc - lkc_r) ** 2) * cfit_t).sum() / (lkc.shape[0] * cfit_t.sum())
+            if lsc.requires_grad:
+                p = p + lam_rates * (lsc ** 2).mean()
         return p
 
     def full_loss():
@@ -653,7 +786,8 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
     obs_t = [np.flatnonzero(g['start_ok']) for g in groups]
     init_tg = [init_targets(gi, g) for gi, g in enumerate(groups)]
     n_obs = max(len(ob) for ob in obs_t)
-    params = [p for p in (th, ba, ld, le, ls) if p.requires_grad]
+    net_c, rates_c = ([thc, bac], [lkc, lsc]) if ch is not None else ([], [])
+    params = [p for p in [th, ba, ld, le, ls] + net_c + rates_c if p.requires_grad]
     pl = [] if prolif_params is None else [p for p in prolif_params if p.requires_grad]  # proliferation MLP
     H_max = max(1, n_obs - 1 if max_horizon is None else min(int(max_horizon), n_obs - 1))
     horizons = [1]  # geometric curriculum up to the whole time course
@@ -697,7 +831,8 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
 
     def null_draws(r):
         """Observed modes and mRNA of each group drawn from the current model, integrated from its initial states
-        (all trajectories, resampled by their branching weights to the sizes of the observations): diagnostic."""
+        (all trajectories, resampled by their branching weights to the sizes of the observations; multiome: chromatin
+        of the starts, gated dynamics and modes as in the loss): diagnostic."""
         out = []
         C = 1
         with torch.no_grad():
@@ -709,7 +844,12 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                 rep = lambda a: torch.tensor(np.repeat(a[None], C, axis=0), dtype=f64)
                 P = rep(g['X'][t_f])
                 Mn = rep(g['M'][t_f]) if mode == 'sde2' else None
-                Kb = rep(g['K0'][t_f]) if memory_filter else None
+                cs = None
+                if ch is not None:  # chromatin of the starts, as windows_loss
+                    C0 = rep(g['C0'][t_f])
+                    cs = dict(C=torch.bernoulli(C0), Pc=C0)
+                # gate of the compared modes: none with gated targets (sigma), the simulated one otherwise
+                gate_obs = lambda: None if (cs is None or g.get('gate_Y') is not None) else gate_of(cs['C'])
                 logw = np.zeros((C, n)) if g.get('w0') is None else np.repeat(np.asarray(g['w0'])[t_f][None], C, axis=0)
                 tg = [[None] * T for _ in range(C)]
                 mt = [[None] * T for _ in range(C)] if mode == 'sde2' else None
@@ -727,23 +867,27 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                 P0 = P.clone()
                 P0[..., :ns] = torch.tensor(np.asarray(g['stim0'], dtype=float), dtype=f64)
                 s0 = rates_of(np.full(C, min(t_f, T1 - 1)), g.get('cond', 0))[2]
-                record(t_f, as_modes(kon_of(P0, gi, s0)[..., ns:]), Mn, logw)
+                record(t_f, as_modes(kon_of(P0, gi, s0, gate_obs())[..., ns:]), Mn, logw)
                 sl0 = init_tg[gi][0]
                 k0 = as_modes(kon_of(P0[:, sl0], gi, s0)[..., ns:])
                 lo, hi = g['k_lo'][ns:], g['k_hi'][ns:]
                 tau0 = [(sl0, np.clip((k0[c] - lo) / np.maximum(hi - lo, 1e-12), 0.0, 1.0)) for c in range(C)]
                 stim = torch.tensor(g['stim'], dtype=f64)
+                # kon of the starts matched with the trajectory states (nearest states), gated, as windows_loss
+                Km = None if g.get('nearest') is None else kon_of(P0, gi, s0, None if cs is None else gate_of(cs['C']))
                 for t in range(t_f, ob[-1]):
                     tw = np.full(C, t)
                     P = P.clone()
                     P[..., :ns] = stim[tw][:, None, :]
-                    P, Mn, s_, dlogw, P_obs, Kb = run_interval(P, Mn, gi, tw, sl, Kb)
+                    P, Mn, s_, dlogw, P_obs = run_interval(P, Mn, gi, tw, sl, Km, cs)
                     logw = logw + dlogw.numpy()
-                    if g['targets'][t + 1] is None or not len(g['targets'][t + 1]):
-                        continue
                     P_obs = P_obs.clone()
                     P_obs[..., :ns] = stim[tw][:, None, :]
-                    kon = Kb[..., ns:] if Kb is not None else kon_read(P_obs, gi, s_)[..., ns:]
+                    if Km is not None:
+                        Km = kon_of(P_obs, gi, s_, None if cs is None else gate_of(cs['C']))
+                    if g['targets'][t + 1] is None or not len(g['targets'][t + 1]):
+                        continue
+                    kon = kon_of(P_obs, gi, s_, gate_obs())[..., ns:]
                     record(t + 1, as_modes(kon), Mn, logw)
                 draws = [dict(targets=tg[c], M_targets=None if mt is None else mt[c], tau0=tau0[c])
                          for c in range(C)]
@@ -758,7 +902,7 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         cut = np.cumsum([len(g['targets'][t]) for t in ts])[:-1]
         perms = {j: r.permutation(int(sum(len(g['targets'][t]) for t in ts))) for j in js}
         out = {}
-        for key in ('targets', 'M_targets', 'wtargets'):
+        for key in ('targets', 'M_targets', 'wtargets', 'gate_Y'):
             if g.get(key) is None:
                 continue
             A = np.concatenate([g[key][t] for t in ts])
@@ -783,12 +927,14 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                 if g['targets'][t] is None or not len(g['targets'][t]):
                     continue
                 tau = pos(g['targets'][t][:, ns:])
-                a_ = acc.setdefault(g['idx'], [0.0, 0])
-                a_[0], a_[1] = a_[0] + tau.sum(0), a_[1] + len(tau)
+                wt = np.ones_like(tau) if g.get('gate_Y') is None else \
+                    np.asarray(g['gate_Y'][t], dtype=float)[:, ns:]  # multiome: gate-weighted mean of sigma
+                a_ = acc.setdefault(g['idx'], [0.0, 0.0])
+                a_[0], a_[1] = a_[0] + (wt * tau).sum(0), a_[1] + wt.sum(0)
         s_ = torch.exp(ls.detach().clamp(ls_lo, ls_hi)).mean(dim=(0, 1)).numpy()[ns:]
         with torch.no_grad():
             for i, (tot, n) in acc.items():
-                m = np.clip(tot / max(n, 1), 1e-3, 1 - 1e-3)
+                m = np.clip(tot / np.maximum(n, 1e-12), 1e-3, 1 - 1e-3)
                 b[i, ns:] = torch.tensor(np.log(m / (1 - m)) / s_, dtype=f64)
 
     def null_grad():
@@ -878,7 +1024,8 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         w_term.update(saved)
         r = np.random.default_rng(seed + 4)
         for gi, (g, d) in enumerate(zip(groups, null_draws(r))):
-            uk, um = units(gi, g).numpy(), units(gi, g, mrna=True).numpy()
+            uk = units(gi, g).numpy()
+            um = units(gi, g, mrna=True).numpy() if mode == 'sde2' else None  # mRNA units: explicit mRNA only
             for t in obs_t[gi]:
                 obs_k = kon_targets(g, t, np.arange(len(g['targets'][t]))).mean(0) / uk
                 line = f"[term_diag] group {gi} t={times[t]:g}: modes sim {p2(d['targets'][t][:, ns:].mean(0) / uk)} " \
@@ -946,7 +1093,7 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
 
     hist = {'before': full_loss()}
     if params or pl:
-        train(adam([th, ba], [ld, le, ls], prolif=True), epochs,
+        train(adam([th, ba] + net_c, [ld, le, ls] + rates_c, prolif=True), epochs,
               prox=prox_l1 if lam_t is not None and learn_theta else None, prolif=bool(pl))
         if adaptive and free_theta and qut_level is not None and learn_theta:
             # Second pass: adaptive lasso on the support of the first one, at its QUT given the first pass
@@ -964,7 +1111,8 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
             if verb:
                 print(f"[fit_free_running] adaptive lasso: {int((w1[..., ns:] > 0).sum())} edges of the first pass, "
                       f"QUT per target " + np.array2string(lam2[ns:], precision=4), flush=True)
-            train(adam([th, ba], [ld, le, ls], prolif=True), epochs, prox=prox_l1, prolif=bool(pl))
+            train(adam([th, ba] + net_c, [ld, le, ls] + rates_c, prolif=True), epochs, prox=prox_l1,
+                  prolif=bool(pl))
     hist['after'] = full_loss()
     if export_states:  # trajectories of the fitted model at each observed time, with their transported targets
         states = []
@@ -983,9 +1131,21 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
             P0[:, :ns] = np.asarray(g['stim0'], dtype=float)
             kon0 = np.array(g['targets'][t_f][rows], dtype=float)
             kon0[:, :ns] = 0.0
-            states.append(dict(gi=gi, t=int(t_f), P=P0, kon=kon0, w=np.full(len(P0), 1.0 / max(len(P0), 1))))
+            e_ = dict(gi=gi, t=int(t_f), P=P0, kon=kon0, w=np.full(len(P0), 1.0 / max(len(P0), 1)))
+            if g.get('gate_Y') is not None:  # multiome: RNA levels (u g) and gates of their cells
+                gt0 = np.array(g['gate_Y'][t_f][rows], dtype=float)
+                lo0, hi0 = g['k_lo'], g['k_hi']
+                u0 = np.clip((kon0 - lo0) / np.maximum(hi0 - lo0, 1e-12), 0.0, 1.0)
+                e_['kon'][:, ns:] = (lo0 + u0 * gt0 * (hi0 - lo0))[:, ns:]
+                e_['gate'] = gt0
+            states.append(e_)
         hist['states'] = states
 
+    if ch is not None:
+        hist['chrom'] = dict(theta=(sgn_c * torch.relu(thc) * mask_c + selfc_t).detach().numpy(), basal=bac.detach().numpy(),
+                             kbar=np.broadcast_to(np.where(cfit, np.exp(lkc.detach().numpy()), np.nan), (T1, Rc)).copy(),
+                             scale=np.broadcast_to(np.exp(lsc.detach().clamp(ls_lo, ls_hi).numpy()), (T1, Rc)).copy(),
+                             factor=np.nan if c_factor[0] is None else c_factor[0])
     full_t = lambda p, lo, hi: np.broadcast_to(np.exp(np.clip(p.detach().numpy(), lo, hi)), (n_cond, T1, G)).copy()
     theta_new = signed_theta().detach().numpy()
     return (theta_new, ba.detach().numpy(), full_t(ld, -np.inf, np.inf), full_t(le, le_lo, le_hi),

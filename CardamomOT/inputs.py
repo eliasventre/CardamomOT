@@ -32,39 +32,46 @@ PARAMETER_GROUPS = [
         'k_in_steiner', 'closure_min',
         'min_entropy_change', 'min_nb_separation']),
     ('Literature prior network', [
-        'prior_network_pen', 'max_free_params', 'literature_selection', 'literature_depth', 'literature_resources']),
+        'prior_network_pen', 'max_free_params', 'literature_selection', 'literature_depth', 'literature_resources',
+        'signed_priors_from_link_signs', 'signed_priors_link_score_quantile']),
     ('Stimulus', ['stimulus']),
     ('Per-cell sequencing depth', [
         'use_depth_factor', 'compute_depth_factor', 'allow_depth_correction', 'depth_method', 'depth_by_cell_type',
         'depth_model']),
     ('NB mixture and samples', [
-        'mean_forcing_em', 'batch_size_mixture', 'max_iter_softEM', 'min_mixture_components', 'mixture_min_percentage', 'max_grid_levels',
-        'mixture_transit_nodes', 'mixture_central_position', 'mixture_transit_selection', 'dispersion_max', 'mixture_selection_criterion', 'integrate_samples', 'ref_sample_integration']),
+        'batch_size_mixture', 'min_mixture_components', 'mixture_min_percentage', 'max_grid_levels',
+        'mixture_transit_nodes', 'mixture_central_position', 'dispersion_max', 'mixture_selection_criterion', 'integrate_samples', 'ref_sample_integration']),
+    ('Multiome (RNA + ATAC)', [
+        'multiome', 'max_chrom_levels', 'max_regions_per_gene', 'max_modules_per_gene', 'estimate_gate_offset', 'max_chrom_states', 'compute_atac_capture',
+        'atac_capture_reference_peaks', 'atac_copies', 'atac_eps_max', 'atac_eps_prior', 'atac_eps_prior_count',
+        'weight_chromatin_cost', 'chrom_network_mode', 'chrom_fit_period', 'chrom_error_mode', 'chrom_ratio_smoothing',
+        'chrom_qut_level', 'chrom_network_ridge', 'chrom_min_level_fraction', 'chrom_speed_clock', 'chrom_kbar_fit', 'chrom_kbar_period',
+        'chrom_kbar_prior_weight', 'chrom_stationary_start', 'chrom_rna_readout',
+        'chrom_self_regulation']),
     ('Network inference', [
-        'force_basins', 'temporal_basins', 'min_n_loops', 'ot_gene_weight_schedule', 'fit_ot_cost', 'fit_network_cost', 'fit_likelihood', 'kappa_estimation', 'fit_network_balance', 'transition_constraint_weight', 'max_iter', 'batch_size_traj', 
+        'force_basins', 'temporal_basins', 'min_n_loops', 'ot_gene_weight_schedule', 'fit_ot_cost', 'ot_cost_scaling', 'ot_cost_clip', 'fit_network_cost', 'kappa_estimation', 'transition_constraint_weight', 'max_iter', 'batch_size_traj', 
         'constrain_basal_uniform', 'network_condition_pen', 'mixed_effect_model_conditions',
         'weight_flow_matching',
-        'flow_matching_nodes',
-        'qut_level', 'network_ridge', 'one_hot_probas', 'weight_network_distribution', 'match_kon_weight']),
+        'flow_matching_nodes', 'flow_matching_nodes_position', 'flow_matching_in_ot',
+        'qut_level', 'network_ridge', 'one_hot_probas', 'transit_destination_targets', 'weight_network_distribution', 'match_kon_weight']),
     ('mRNA memory and trajectories', [
-        'inference_mrnas_direct', 'mrna_bridge', 'targets_accounting_late_mrna', 'late_mrna_nodes',
-        'late_mrna_classes', 'min_ratio']),
+        'inference_mrnas_direct', 'min_ratio']),
     ('Refine: kinetic rates by the free-running fit', [
-        'refine_theta_with_sde', 'sde_unitary_for_protonly', 'sde_refit_network', 'sde_free_theta', 'sde_adaptive_lasso', 'sde_qut_reps_adaptive', 'sde_qut_cells', 'fit_scale_theta', 'degradation_rates_per_condition', 'use_temporal_degradations',
+        'refine_theta_with_sde', 'sde_refit_network', 'sde_free_theta', 'sde_adaptive_lasso', 'sde_qut_reps_adaptive', 'sde_qut_cells', 'fit_scale_theta', 'degradation_rates_per_condition', 'use_temporal_degradations',
         'sde_epochs', 'sde_lr', 'sde_lambda_theta', 'sde_lr_rates', 'sde_lr_decay', 'sde_lr_min_frac', 'sde_mode_cost',
-        'sde_kon_weight', 'sde_mrna_weight', 'sde_bptt', 'sde_protein_weight', 'sde_max_horizon',
+        'sde_kon_weight', 'sde_mrna_weight', 'sde_chrom_weight', 'sde_bptt', 'sde_protein_weight', 'sde_max_horizon',
         'sde_horizon_growth', 'sde_windows', 'refine_in_loop']),
     ('Model learning of the regulation function', [
-        'model_learning_grn', 'model_learning_phi', 'model_learning_herbach_form', 'herbach_threshold', 'herbach_threshold_sd', 'model_learning_threshold_bic', 'model_learning_form_neighbours', 'model_learning_herbach_m', 'model_learning_link', 'model_learning_kappa',
+        'model_learning_grn', 'model_learning_chrom', 'model_learning_phi', 'model_learning_herbach_form', 'herbach_threshold', 'herbach_threshold_sd', 'model_learning_threshold_bic', 'model_learning_form_neighbours', 'model_learning_herbach_m', 'model_learning_link', 'model_learning_kappa',
         'model_learning_start', 'model_learning_freeze', 'model_learning_period', 'model_learning_margin',
         'model_learning_score', 'network_relaxed']),
     ('Proliferation and simulation', [
-        'growth_reg_source', 'proliferation_mlp', 'sde_learn_proliferation', 'sde_proliferation_anchor', 'prolif_uses_stimulus', 'n_proliferation_markers', 'ProliferationMLP_per_condition',
+        'growth_reg_source', 'proliferation_mlp', 'sde_learn_proliferation', 'sde_proliferation_anchor', 'prolif_uses_stimulus', 'n_proliferation_markers', 'n_death_markers', 'ProliferationMLP_per_condition',
         'simulation_stochastic',
         'simulation_mrnas_direct',
         'protein_dilution', 'mrna_dilution', 'depth_growth_share']),
     ('Report', ['classifier_method', 'classifier_balance', 'embedding_method_visualization', 'cell_depth_for_representation',
-                'report_normalize', 'report_log1p', 'report_n_umap']),
+                'capture_depth_for_representation', 'report_normalize', 'report_log1p', 'report_n_umap']),
     ('Reproducibility', ['seed']),
 ]
 
@@ -73,7 +80,7 @@ SHEETS = {
     'model_parameters': (
         [('parameter', 'Attribute of NetworkModel (CardamomOT/model/base.py); rows can be added for other attributes'),
          ('value', 'Value for this project (empty = default of base.py); the command-line options of the pipeline '
-                   '(--stimulus, --prior, --mean-forcing, --force-basins, --temporal-basins) override it'),
+                   '(--stimulus, --prior, --force-basins, --temporal-basins) override it'),
          ('description', 'What the parameter does (comment of base.py)')],
         'Parameters of the model for this project, grouped by use: empty value = default of CardamomOT/model/base.py; '
         'a filled value overrides it, and the command-line options override the workbook.'),
@@ -81,7 +88,9 @@ SHEETS = {
         [('genes_queries', 'Genes of interest for the gene selection (select_genes with select_genes = True), one per row'),
          ('proliferation_signatures', 'Proliferation marker genes (get_proliferation_rates), replace the built-in list'),
          ('death_signatures', 'Death marker genes (get_proliferation_rates), replace the built-in list'),
-         ('senescence_signatures', 'Senescence / arrest marker genes (get_proliferation_rates), replace the built-in list')],
+         ('senescence_signatures', 'Senescence / arrest marker genes (get_proliferation_rates), replace the built-in list'),
+         ('proliferation_markers', 'Marker genes of the proliferation states (e.g. of cell_type_proliferation): always '
+                                   'selected, and read by the proliferation rates (MLP, nearest trajectory states)')],
         'Gene lists, one gene per row in each column. Any other column is a named gene list, usable as the '
         'targets (STIMk) or a RATE target of perturbation_inference and perturbation_simulation '
         '(exported as gene_list_<name>.txt).'),
@@ -161,6 +170,35 @@ SHEETS = {
          ('times_test', 'Timepoints of the test cells (split = train; 0 added if absent): times beyond the inference '
                         'ones are held out for the test only; empty = the inference timepoints')],
         'Timepoints, one per row.'),
+    'peak_gene_links': (
+        [('peak', "Region 'chr:start-end' (':', '-' or '_' as separators), matched to the peaks of Data/atac.h5ad by name, "
+                  "else by overlap (at least half of the shorter one)"),
+         ('gene', 'Gene the region regulates (e.g. SCENIC+ region-to-gene)'),
+         ('score', 'Strength of the link (any scale; empty = 1); over the largest score of its method, weight of the '
+                   'region in the gate of the gene'),
+         ('method', 'Free label of the source (e.g. scenicplus, user); empty = user'),
+         ('force', 'Unused for these links (kept for the same syntax)')],
+        'Multiome: links region -> gene, added to those of the .h5mu (uns) and of the files of link_files; '
+        'select_regions chooses the regions of each selected gene among them.'),
+    'tf_peak_links': (
+        [('tf', 'Transcription factor (gene name)'),
+         ('peak', "Region it binds, 'chr:start-end' (matched as in peak_gene_links)"),
+         ('score', 'Strength of the binding (any scale, compared within its method; empty = 1)'),
+         ('sign', '+ / - (or +1 / -1): effect of the TF on the accessibility, empty = unknown'),
+         ('method', 'Free label: scenicplus, footprint...; empty = user'),
+         ('force', 'True: signed prior (existence and sign constrained) whatever signed_priors_from_link_signs')],
+        'Multiome: TF binding to regions (SCENIC+ cistromes, Dictys footprints), for the prior of the chromatin '
+        'network (ref_network_chrom, build_reference_network).'),
+    'link_files': (
+        [('path', 'File of links (csv, tsv, txt, gz, parquet; h5ad for SCENIC+ cistromes), absolute or relative to '
+                  'Data/'),
+         ('format', "'table' (columns of one of the sheets peak_gene_links, tf_peak_links), 'scenicplus' "
+                    "(region-to-gene table: region / target / importance / rho; cistromes: TF / region table or the "
+                    "cistromes AnnData, e.g. cistromes_direct.h5ad; or eRegulon table), 'dictys' (TF binding in "
+                    "footprints: TF / loc / score)"),
+         ('method', 'Label of these links (default: the format; footprint for the TF-region links of dictys)')],
+        'Multiome: outputs of regulatory tools too large for the workbook, read and added to the links of the other '
+        'sheets and of the .h5mu.'),
     'proliferation_rates': (
         [('cell_type', 'Cell type (as in obs cell_type_proliferation, else cell_type_transition, else cell_type)'),
          ('net_rate_per_hour', 'Reference net proliferation rate (birth - death), in h^-1; without the inference '
@@ -180,7 +218,8 @@ SHEETS = {
         'with neither keeps its literature estimate.'),
     'transition_rates': (
         [('from \\ to', 'Source cell type (rows) and target cell types (header): transition rates in h^-1 '
-                        '(off-diagonal, 0 = no direct transition; diagonal ignored)')],
+                        '(off-diagonal, 0 = no direct transition, empty = unknown: the split of the source type is '
+                        'left free; diagonal ignored)')],
         'Cell-type transition rate matrix (Markov generator) constraining optimal transport through the '
         'probabilities expm(Q dt): first column = source cell types, header = target cell types '
         '(as in obs cell_type_transition, else cell_type). To give a matrix per sample, add a column sample_id '
@@ -279,7 +318,7 @@ def upgrade_workbook(path, out=None):
     """
     Brings an existing workbook to the current layout without touching the values of the kept sheets: the headers
     sample_id, birth_rate_per_hour / death_rate_per_hour of proliferation_rates, TRANS1 of perturbation_inference,
-    times_test of times (former times_to_inference / times_to_simulate renamed), and the removal of the former sheets
+    proliferation_markers of gene_lists, times_test of times (former times_to_inference / times_to_simulate renamed), and the removal of the former sheets
     doubling_times and population_sizes. Saved in place (out=None) or as `out`.
     Returns what was changed.
     """
@@ -298,7 +337,8 @@ def upgrade_workbook(path, out=None):
                 cell.comment = Comment(dict(SHEETS['times'][0])[new], 'CardamomOT', width=320, height=90)
     for sheet, column, pos in (('proliferation_rates', 'sample_id', 3), ('perturbation_inference', 'TRANS1', 8),
                                ('proliferation_rates', 'birth_rate_per_hour', 4),
-                               ('proliferation_rates', 'death_rate_per_hour', 5), ('times', 'times_test', 3)):
+                               ('proliferation_rates', 'death_rate_per_hour', 5), ('times', 'times_test', 3),
+                               ('gene_lists', 'proliferation_markers', 5)):
         ws = wb[sheet] if sheet in wb.sheetnames else None
         if ws is not None and column not in [c.value for c in ws[1]]:
             doc = dict(SHEETS[sheet][0])[column]
@@ -501,15 +541,24 @@ def export(wb, out_dir):
 
     gl = read_sheet(wb, 'gene_lists')
     for col, name in [('genes_queries', 'genes_queries.txt'), ('proliferation_signatures', 'proliferation_signatures.txt'),
-                      ('death_signatures', 'death_signatures.txt'), ('senescence_signatures', 'senescence_signatures.txt')]:
+                      ('death_signatures', 'death_signatures.txt'), ('senescence_signatures', 'senescence_signatures.txt'),
+                      ('proliferation_markers', 'proliferation_markers.txt')]:
         genes = _values(gl, col)
         if genes:
             write(name, '\n'.join(map(str, genes)) + '\n')
-    known = {'genes_queries', 'proliferation_signatures', 'death_signatures', 'senescence_signatures'}
+    known = {'genes_queries', 'proliferation_signatures', 'death_signatures', 'senescence_signatures',
+             'proliferation_markers'}
     for col in gl.columns:
         genes = _values(gl, col) if col not in known and not str(col).startswith('_col') else []
         if genes:
             write(f'gene_list_{col}.txt', '\n'.join(map(str, genes)) + '\n')
+
+    # Multiome links (peak_gene_links, tf_peak_links) and the files of tools (link_files): csv
+    for name in ('peak_gene_links', 'tf_peak_links', 'link_files'):
+        df = read_sheet(wb, name)
+        df = df.loc[:, [c for c in df.columns if not str(c).startswith('_col')]] if len(df) else df
+        if len(df):
+            df.to_csv(os.path.join(out_dir, f'{name}.csv'), index=False)
 
     overrides = {}
     st_all = read_sheet(wb, 'stimulus_inference_schedule')
@@ -732,7 +781,8 @@ def export(wb, out_dir):
                 continue
             m = d.drop(columns=[c for c in ('sample_id',) if c in d]).set_index(first)
             m.index = m.index.astype(str)
-            m = m.dropna(axis=1, how='all')
+            # empty columns dropped unless a cell type (its empty rates: unknown)
+            m = m[[c for c in m.columns if str(c) in set(m.index) or m[c].notna().any()]]
             m.to_csv(os.path.join(out_dir, 'transition_rates.csv' if sid is None else f'transition_rates__{sid}.csv'))
 
 

@@ -3,8 +3,9 @@ Gene selection from the whole transcriptome (select_genes.py, select_genes = Tru
 
 1. terminal genes among the high-entropy genes of O. Gandrillon's workflow (gandrillon.py: KD and BUB-entropy
    changes between consecutive timepoints, which carry the time information), each chosen with a round robin over
-   the cell types (each against the rest, Wilcoxon on log-normalised counts; significantly DE genes first) so that
-   all cell types are covered (no cell type: by decreasing entropy change):
+   the cell types and, when labelled, the proliferation states of cell_type_proliferation (each against the rest,
+   Wilcoxon on log-normalised counts; significantly DE genes first) so that all of them are covered (no cell type:
+   by decreasing entropy change):
    - at most n_query genes of genes_queries (gene_lists sheet);
    - fate drivers of the classical OT (round robin over the fates);
    - at least n_entropy entropy genes (at least 2 per cell type);
@@ -59,7 +60,8 @@ def _dense(X):
 def de_groups(adata, genes, cell_type_key=None, sample_key='dataset_id', depth=None):
     """
     Wilcoxon scores (scanpy rank_genes_groups, log-normalised counts) of the genes for each cell type
-    (cell_type_key) against the rest, within each sample (obs[sample_key]; sample differences are not taken
+    (cell_type_key: one obs column or a list of them, e.g. cell_type and cell_type_proliferation, each labelling
+    ranked on its own) against the rest, within each sample (obs[sample_key]; sample differences are not taken
     for dynamics). No timepoint groups: the entropy changes of the candidates already carry the time.
     depth: per-cell depth factors (log1p of the counts at the reference depth) or None (total-count normalisation).
     Returns a DataFrame genes x groups ('<key>=<c>', prefixed by '<sample>|' with several samples) of
@@ -76,7 +78,7 @@ def de_groups(adata, genes, cell_type_key=None, sample_key='dataset_id', depth=N
     smp = full.obs[sample_key].astype(str).to_numpy(dtype=object) if sample_key in full.obs else np.zeros(full.n_obs).astype(str)
     multi = len(np.unique(smp)) > 1
     scores, padj = {}, {}
-    keys = [(cell_type_key, cell_type_key)] if cell_type_key else []
+    keys = [(k, k) for k in _ct_keys(cell_type_key)]
     for sample in np.unique(smp):
         sub = full[smp == sample].copy()
         prefix = f'{sample}|' if multi else ''
@@ -94,12 +96,19 @@ def de_groups(adata, genes, cell_type_key=None, sample_key='dataset_id', depth=N
     return pd.DataFrame(scores, index=genes), pd.DataFrame(padj, index=genes)
 
 
+def _ct_keys(cell_type_key):
+    """obs columns of cell_type_key (None, one column or a list of them)."""
+    if not cell_type_key:
+        return []
+    return [cell_type_key] if isinstance(cell_type_key, str) else [k for k in cell_type_key if k]
+
+
 def nb_init_separation(X, times, cell_types=None, n_cells=1024, seuil=0.01, seed=0, depth=None, dispersion_max=None):
     """
     Separation of the extreme modes found by the initialization of the NB mixture (group_init,
     as in infer_mixture: one mode per time, and per cell type, with a common rate; the most
     diverse labelling kept), per gene (column of X), on at most n_cells cells per timepoint (None = all).
-    A gene whose initialization gives no distinct basins is unlikely to get them from the CEM.
+    A gene whose initialization gives no distinct basins is unlikely to get them from the grids.
     depth: per-cell depth factors (NB(k, c / s_i)) or None. dispersion_max: cap of the rate c, as in the mixture.
     The cells of each timepoint are drawn in proportion to the cell types, as the sub-sample of the mixture.
     """
@@ -246,18 +255,126 @@ def literature_probabilities(W, ns, F, covered, weight=1.0, pseudo=1.0):
     are unchanged; w = 0 stays 0 (the literature reweights, it does not create edges).
     Returns (W', (LR+, LR-)).
     """
+    lr = evidence_lr(W, ns, F, covered, pseudo)
+    return reweight(W, ns, F, covered, lr, weight), lr
+
+
+def evidence_lr(W, ns, F, covered, pseudo=1.0):
+    """(LR+, LR-) = P(F | edge) / P(F | no edge) and its complement for a binary evidence F (gene block) on the covered
+    pairs (self-loops excluded), W as soft labels (pseudo pairs at the mean evidence); (1, 1) without covered pair."""
     G = W.shape[0] - ns
     w = np.clip(W[ns:, ns:], 0.0, 1.0 - 1e-6)
     cov = covered & ~np.eye(G, dtype=bool)
     wc, fc = w[cov], F[cov]
+    if not wc.size:
+        return 1.0, 1.0
     p1 = ((wc * fc).sum() + pseudo * fc.mean()) / (wc.sum() + pseudo)
     p0 = (((1 - wc) * fc).sum() + pseudo * fc.mean()) / ((1 - wc).sum() + pseudo)
-    lr_pos, lr_neg = p1 / max(p0, 1e-12), (1 - p1) / max(1 - p0, 1e-12)
-    lr = np.where(cov, np.where(F, lr_pos, lr_neg), 1.0) ** weight
-    odds = w / (1 - w) * lr
+    return p1 / max(p0, 1e-12), (1 - p1) / max(1 - p0, 1e-12)
+
+
+def reweight(W, ns, F, covered, lr, weight=1.0):
+    """Edge probabilities W with the odds of the covered gene pairs times LR+^weight where F, LR-^weight elsewhere;
+    stimulus rows unchanged, w = 0 stays 0."""
+    G = W.shape[0] - ns
+    w = np.clip(W[ns:, ns:], 0.0, 1.0 - 1e-6)
+    cov = covered & ~np.eye(G, dtype=bool)
+    odds = w / (1 - w) * np.where(cov, np.where(F, lr[0], lr[1]), 1.0) ** weight
     out = W.copy()
     out[ns:, ns:] = np.where(w > 0, odds / (1 + odds), 0.0)
-    return out, (lr_pos, lr_neg)
+    return out
+
+
+def _evidence_background(F, cov):
+    """Chance P(F | no edge) of each gene pair for a binary evidence F on the covered pairs cov (G, G): rank-1
+    independence model row rate x column rate / overall rate (promiscuous regulators, targets with many regions)."""
+    c = cov & ~np.eye(F.shape[0], dtype=bool)
+    f = F[c].mean() if c.any() else 0.0
+    n_r, n_c = c.sum(axis=1), c.sum(axis=0)
+    r = np.where(n_r > 0, (F & c).sum(axis=1) / np.maximum(n_r, 1), f)
+    k = np.where(n_c > 0, (F & c).sum(axis=0) / np.maximum(n_c, 1), f)
+    return np.clip(r[:, None] * k[None, :] / max(f, 1e-12), 1e-4, 1 - 1e-4)
+
+
+def latent_class_probabilities(W, ns, views, weights=None, n_bins=6, pseudo=1.0, n_iter=500, tol=1e-7):
+    """
+    Dawid-Skene latent class model of the gene edges: a latent edge z per off-diagonal gene pair, seen through
+    conditionally independent views: the data edge probability W (categories w = 0 and n_bins - 1 quantile bins of
+    w > 0, class-conditional frequencies: W is calibrated along with the sources) and each binary evidence
+    (name, F, covered) (missing on the uncovered pairs), with P(F | no edge) = b (chance support of the pair,
+    _evidence_background) and P(F | edge) = s + (1 - s) b, s the sensitivity of the source. EM from W as soft labels
+    (class 1 = edge), pseudo counts toward the pooled frequencies; identifiable with at least two evidences.
+    weights {name: exponent} on the log-likelihood ratio of an evidence in the posterior (default 1).
+    Returns (W' = P(z | views) on every gene pair (w = 0 included: an edge the data network missed but the sources
+    support), stimulus rows unchanged; fit: prior, bin_edges, calibration P(z | bin of W alone), sensitivity and mean
+    chance support of each evidence, apply(W) for other edge probability matrices of the same genes).
+    """
+    G = W.shape[0] - ns
+    off = ~np.eye(G, dtype=bool)
+    w = np.clip(W[ns:, ns:][off], 0.0, 1.0)
+    pos = w[w > 0]
+    edges = np.unique(np.quantile(pos, np.linspace(0, 1, n_bins)[1:-1])) if pos.size else np.array([])
+
+    def bins(x):
+        return np.where(x > 0, 1 + np.searchsorted(edges, x, side='right'), 0)
+    cw, B = bins(w), len(edges) + 2
+    xs = []  # per evidence, on its covered pairs only: indices, support, chance support b
+    for _, F, c in views:
+        b = _evidence_background(np.asarray(F, bool), np.asarray(c, bool))[off]
+        i_c = np.flatnonzero(np.asarray(c, bool)[off])
+        xs.append((i_c, np.asarray(F, bool)[off][i_c], b[i_c]))
+    fw = np.bincount(cw, minlength=B) / len(cw)
+    r = np.clip(w, 1e-3, 1 - 1e-3) * (w > 0)
+    s = np.full(len(xs), 0.5)
+
+    def log_ratio(sens, wt):
+        # sum over the evidences of wt x log P(F | edge) / P(F | no edge), on their covered pairs
+        lr = np.zeros(len(w))
+        for k, (i_c, x, b) in enumerate(xs):
+            p1 = sens[k] + (1 - sens[k]) * b
+            lr[i_c] += wt[k] * np.where(x, np.log(p1 / b), np.log1p(-p1) - np.log1p(-b))
+        return lr
+    prev = None
+    for _ in range(n_iter):
+        pi = np.clip(r.mean(), 1e-6, 1 - 1e-6)
+        pw = [(np.bincount(cw, weights=rk, minlength=B) + pseudo * fw) / (rk.sum() + pseudo) for rk in (r, 1 - r)]
+        for k, (i_c, x, b) in enumerate(xs):
+            rc = r[i_c]
+            det = np.where(x, s[k] / (s[k] + (1 - s[k]) * b), 0.0)  # P(the source saw the edge | F, edge)
+            s[k] = ((rc * det).sum() + pseudo * 0.5) / (rc.sum() + pseudo)
+        r = 1.0 / (1.0 + np.exp(np.log((1 - pi) / pi) + np.log(pw[1][cw] / pw[0][cw]) - log_ratio(s, np.ones(len(xs)))))
+        par = np.concatenate([[pi], pw[0], pw[1], s])
+        if prev is not None and np.max(np.abs(par - prev)) < tol:
+            break
+        prev = par
+    wt = np.array([float((weights or {}).get(name, 1.0)) for name, _, _ in views])
+    cal = pi * pw[0] / (pi * pw[0] + (1 - pi) * pw[1])
+
+    lr_w = log_ratio(s, wt)
+
+    def apply(Wx):
+        wx = np.clip(Wx[ns:, ns:][off], 0.0, 1.0)
+        lo = np.log(pi / (1 - pi)) + np.log(pw[0][bins(wx)] / pw[1][bins(wx)]) + lr_w
+        out = np.array(Wx, dtype=float)
+        blk = np.zeros((G, G))
+        blk[off] = 1.0 / (1.0 + np.exp(-lo))
+        out[ns:, ns:] = blk
+        return out
+    fit = dict(prior=float(pi), bin_edges=edges, calibration=cal, apply=apply,
+               sensitivity={name: float(sk) for (name, _, _), sk in zip(views, s)},
+               chance={name: float(b.mean()) if len(b) else np.nan for (name, _, _), (_, _, b) in zip(views, xs)})
+    return apply(W), fit
+
+
+def link_probabilities(W, W_ref, ns, evidence, weight=1.0, pseudo=1.0):
+    """W reweighted by each evidence (name, F, covered) of the regulatory links (multiome.links.link_evidence), its
+    likelihood ratios estimated on W_ref (data edge probabilities) and multiplied (independent methods).
+    Returns (W', {name: (LR+, LR-)})."""
+    lrs = {}
+    for name, F, cov in evidence:
+        lrs[name] = evidence_lr(W_ref, ns, F, cov, pseudo)
+        W = reweight(W, ns, F, cov, lrs[name], weight)
+    return W, lrs
 
 
 def steiner_selection(W, roots, required, optional, budget, k_in=10, k_stim=10, w_min=0.05, edge_prior=0.9, C=None,
@@ -473,7 +590,8 @@ def select_genes(adata, queries, num_max_genes, n_query=20, n_entropy=10, stim=N
                  n_cells_network=1000, sample_key='dataset_id', forced_genes=None, marker_genes=None,
                  stimulus_targets=None, drivers=None, n_driver=0,
                  species=None, use_depth_factor=False, report_edge_prob=0.6, entropy_preselection=True,
-                 sample_combination='consensus', seed=0, verb=True):
+                 sample_combination='consensus', links=None, link_weight=1.0, chromatin=None, n_chromatin=0,
+                 extra_free_params=None, seed=0, verb=True):
     """
     Full selection on raw counts (see module docstring). n_query + n_entropy must leave budget for
     the paths (< num_max_genes). The network is turned into edge probabilities against the same
@@ -513,14 +631,31 @@ def select_genes(adata, queries, num_max_genes, n_query=20, n_entropy=10, stim=N
     transitions; an edge must be supported in several samples, for a network shared by them), 'any' = probabilistic
     OR 1 - prod(1 - W_s) (an edge supported in one sample is a candidate, for independent condition networks), with a
     closure balanced over the samples (steiner_selection).
+    Multiome: links (multiome.links.collect_links tables): each method of the regulatory links (link_evidence: a TF
+    binding a region linked to the target, TF-gene links) is a source of evidence on the edges; with at least two
+    sources (methods, and the literature when used), edge probabilities = the larger of the data probability and of
+    the posterior of a latent class model in which the data edge probabilities are calibrated along with the sources
+    (latent_class_probabilities; exponents link_weight and literature_weight on their log-likelihood ratios): the
+    sources add edges, including edges the data network missed, and never remove one (false negatives cost more);
+    with one source, likelihood ratio calibrated on the data edge probabilities (literature_probabilities,
+    link_probabilities). chromatin: ranking score
+    (Series indexed by gene) of the genes with a linked region dynamic across the groups of cells
+    (multiome.regions.gene_chromatin): the n_top_entropy strongest pass the variability floor whatever their RNA and
+    join the network universe; with n_chromatin > 0, the first n_chromatin are required terminals (role 'chromatin',
+    after the fate drivers), the others fill the budget.
+    extra_free_params: callable (selected names) -> free parameters added to those of the literature prior in the
+    parameter budget (chromatin network).
     Returns (selected gene names, report DataFrame, dict(C, C_null, W, genes) or None,
     literature prior of the selection (G x G, selection order) or None).
     """
     import scanpy as sc
     n_driver = n_driver if drivers else 0
-    if n_query + n_entropy + n_driver >= num_max_genes and not max_free_params:
-        raise ValueError(f"n_query_genes + n_entropy_genes + n_driver_genes ({n_query} + {n_entropy} + {n_driver}) "
-                         f"must be lower than "
+    chromatin = pd.Series(dtype=float) if chromatin is None else chromatin.sort_values(ascending=False)
+    n_chromatin = n_chromatin if len(chromatin) else 0
+    if n_query + n_entropy + n_driver + n_chromatin >= num_max_genes and not max_free_params:
+        chrom_txt = (" + chromatin genes", f" + {n_chromatin}") if n_chromatin else ("", "")
+        raise ValueError(f"n_query_genes + n_entropy_genes + n_driver_genes{chrom_txt[0]} ({n_query} + "
+                         f"{n_entropy} + {n_driver}{chrom_txt[1]}) must be lower than "
                          f"num_max_genes ({num_max_genes}) to leave budget for the paths from the stimulus")
     names = np.asarray(adata.var_names).astype(str)
     name_set = set(names)
@@ -560,7 +695,10 @@ def select_genes(adata, queries, num_max_genes, n_query=20, n_entropy=10, stim=N
     if depth is not None:
         X = X / depth[sub, None].astype(np.float32)
     t_sub, s_sub = times[sub], smp[sub]
-    cts = adata.obs[cell_type_key].astype(str).to_numpy(dtype=object) if cell_type_key else None
+    # Cell types of the NB initialization: the first labelling (that of the mixture), the others only group the
+    # round robins
+    ct_keys = _ct_keys(cell_type_key)
+    cts = adata.obs[ct_keys[0]].astype(str).to_numpy(dtype=object) if ct_keys else None
     if verb:
         print(f"[gene_selection] Universe: {len(u_names)} genes (protein-coding, no mito/ribo, >= 3 cells); "
               f"gene scores on {len(sub)} cells (<= {n_cells_entropy} per time"
@@ -597,13 +735,24 @@ def select_genes(adata, queries, num_max_genes, n_query=20, n_entropy=10, stim=N
     # Forced genes stay selectable whatever their variability
     below = [g for g in forced if g in set(u_names[~eligible])]
     eligible[np.isin(u_names, forced)] = True
+    n_rna = int(eligible.sum())
+    # Genes with dynamic chromatin pass whatever their RNA (primed genes): the n_top_entropy strongest, as the entropy
+    # candidates (with many cells, most linked regions vary significantly)
+    chrom_all = [g for g in chromatin.index if g in set(u_names)]
+    chrom = chrom_all[:int(n_top_entropy)]
+    n_primed = int(np.sum(np.isin(u_names, chrom) & ~eligible))
+    eligible[np.isin(u_names, chrom)] = True
     if below and verb:
         print(f"[gene_selection] Warning: perturbed genes kept although below the variability floor: {below}")
     dropped_q = [g for g in queries if g in set(u_names[~eligible])]
     if verb:
         print(f"[gene_selection] Variability floor: {len(u_names) - n_mde} genes with entropy change < "
-              f"{min_entropy_change} bit, {n_mde - int(eligible.sum())} candidate terminals without distinct NB "
+              f"{min_entropy_change} bit, {n_mde - n_rna} candidate terminals without distinct NB "
               f"basins at initialization (separation < {min_nb_separation}); {int(eligible.sum())} genes kept")
+        if chrom:
+            print(f"[gene_selection] Chromatin: {len(chrom_all)} genes of the universe with a dynamic linked region, "
+                  f"the {len(chrom)} strongest candidates (n_top_entropy), {n_primed} of them kept although below the "
+                  f"RNA floor (primed)")
         if dropped_q:
             print(f"[gene_selection] {len(dropped_q)} query genes below the floor, dropped: "
                   f"{dropped_q[:15]}{' ...' if len(dropped_q) > 15 else ''}")
@@ -634,7 +783,7 @@ def select_genes(adata, queries, num_max_genes, n_query=20, n_entropy=10, stim=N
     # closure) among the entropy candidates only; the perturbed genes are always kept
     allowed = None
     if entropy_preselection and ent_candidates:
-        allowed = set(ent_candidates) | set(forced)
+        allowed = set(ent_candidates) | set(forced) | set(chrom)
         out_q = [g for g in queries if g not in allowed]
         out_d = [g for g, _ in drivers if g not in allowed]
         queries = [g for g in queries if g in allowed]
@@ -656,7 +805,9 @@ def select_genes(adata, queries, num_max_genes, n_query=20, n_entropy=10, stim=N
     # the budget; queries ordered by entropy change too
     rank_e = {g: i for i, g in enumerate(ent_candidates)}
     queries = sorted(queries, key=lambda g: rank_e.get(g, len(rank_e)))
-    q_all = round_robin(queries, scores, len(queries), padj=padj)
+    # Forced genes are required anyway: they do not take the place of a query
+    q_free = [g for g in queries if g not in set(forced)]
+    q_all = round_robin(q_free, scores, len(q_free), padj=padj)
     e_all = round_robin([g for g in ent_candidates if g not in queries], scores, len(ent_candidates), padj=padj)
     # Fate drivers (classical OT, already in round robin over the fates), then entropy genes
     q_req = q_all[:n_query]
@@ -664,21 +815,28 @@ def select_genes(adata, queries, num_max_genes, n_query=20, n_entropy=10, stim=N
     d_all = [x for x in drivers if x[0] not in taken]
     d_req = d_all[:n_driver]
     taken |= {g for g, _ in d_req}
-    e_all = [x for x in e_all if x[0] not in {g for g, _ in d_req}]
+    # Genes with dynamic chromatin, strongest first
+    c_all = [(g, f'chromatin={chromatin[g]:.1f}') for g in chrom if g not in taken] if n_chromatin else []
+    c_req = c_all[:n_chromatin]
+    taken |= {g for g, _ in c_req}
+    e_all = [x for x in e_all if x[0] not in {g for g, _ in d_req + c_req}]
     e_req = [x for x in e_all if x[0] not in taken][:n_entropy]
-    required = list(dict.fromkeys(forced + [g for g, _ in q_req] + [g for g, _ in d_req] + [g for g, _ in e_req]))
-    group = dict(q_all + e_all + d_all)
-    # Role of a gene in several lists: perturbed > marker > query > driver > entropy
+    required = list(dict.fromkeys(forced + [g for g, _ in q_req] + [g for g, _ in d_req] + [g for g, _ in c_req]
+                                  + [g for g, _ in e_req]))
+    group = dict(e_all + c_all + q_all + d_all)
+    # Role of a gene in several lists: perturbed > marker > query > driver > chromatin > entropy
     markers = set(marker_genes or [])
-    role = {**{g: 'entropy' for g, _ in e_all}, **{g: 'driver' for g, _ in d_all}, **{g: 'query' for g, _ in q_all},
-            **{g: 'marker' if g in markers else 'perturbed' for g in forced}}
-    # Budget left: further queries, drivers and entropy genes in turn
-    rest = [[g for g, _ in lst if g not in required] for lst in (q_all, d_all, e_all)]
+    role = {**{g: 'entropy' for g, _ in e_all}, **{g: 'chromatin' for g, _ in c_all}, **{g: 'driver' for g, _ in d_all},
+            **{g: 'query' for g, _ in q_all}, **{g: 'marker' if g in markers else 'perturbed' for g in forced}}
+    # Budget left: further queries, drivers, chromatin and entropy genes in turn
+    rest = [[g for g, _ in lst if g not in required] for lst in (q_all, d_all, c_all, e_all)]
     optional = list(dict.fromkeys(g for i in range(max(map(len, rest), default=0)) for lst in rest if i < len(lst)
                                   for g in [lst[i]]))
     if verb:
-        print(f"[gene_selection] Required terminals: {len(q_req)}/{len(queries)} queries, {len(d_req)} fate drivers, "
-              f"{len(e_req)} entropy genes (round robin over {scores.shape[1]} cell-type groups)")
+        print(f"[gene_selection] Required terminals: {len(forced)} forced genes, {len(q_req)}/{len(q_free)} queries, "
+              f"{len(d_req)} fate drivers, "
+              + (f"{len(c_req)} chromatin genes, " if chrom else "")
+              + f"{len(e_req)} entropy genes (round robin over {scores.shape[1]} cell-type groups)")
         if len(e_req) < n_entropy:
             print(f"[gene_selection] Warning: only {len(e_req)} entropy genes available (n_entropy_genes = {n_entropy})")
 
@@ -691,7 +849,7 @@ def select_genes(adata, queries, num_max_genes, n_query=20, n_entropy=10, stim=N
         # Network universe: highly variable genes + all candidate terminals
         # Listed stimulus targets join the network universe, so that the constraint can apply
         # Listed stimulus targets are possible interactions only: they do not enter the network universe
-        keep = hvg | np.isin(u_names, pool)
+        keep = hvg | np.isin(u_names, pool + chrom)
         if allowed is not None:
             keep = np.isin(u_names, list(allowed))  # entropy pre-selection: the network stays among them
         net_genes = list(u_names[keep])
@@ -737,27 +895,73 @@ def select_genes(adata, queries, num_max_genes, n_query=20, n_entropy=10, stim=N
         if multi:
             net.update(W_samples=np.stack([q[3] for q in parts]), samples=np.array(dyn), sample_weights=w)
         lg = _literature(names, species, literature, literature_resources, verb)
+        F = covered = None
         if lg is not None:
             # Feasibility with any intermediate (the selection is not known yet)
             reg, tgt = lg.coverage(net_genes)
             F = lg.feasibility(net_genes, literature_depth)
             covered = reg[:, None] & tgt[None, :]
-            W, lr = literature_probabilities(net['W'], ns, F, covered, literature_weight)
-            net.update(W=W, W_data=net['W'], F=F)
-            if multi:  # same literature reweighting of each sample (closure balance, edges per sample)
-                net['W_samples'] = np.stack([literature_probabilities(Ws, ns, F, covered, literature_weight)[0]
-                                             for Ws in net['W_samples']])
             if verb:
                 print(f"[gene_selection] Literature (depth {literature_depth}): {reg.mean() * 100:.0f}% of the genes "
                       f"covered as regulators, {tgt.mean() * 100:.0f}% as targets, {F[reg][:, tgt].mean() * 100:.1f}% "
-                      f"of the covered pairs feasible; LR {lr[0]:.2f} (feasible) / {lr[1]:.2f} (infeasible)")
+                      f"of the covered pairs feasible")
+        ev = []
+        if links is not None and link_weight:
+            from ..multiome.links import link_evidence
+            ev = link_evidence(net_genes, links)
+            if verb:
+                for name, F_m, cov_m in ev:
+                    print(f"[gene_selection] Links {name}: {cov_m.any(axis=1).mean() * 100:.0f}% of the network "
+                          f"genes covered as regulators, {cov_m.any(axis=0).mean() * 100:.0f}% as targets, "
+                          f"{F_m[cov_m].mean() * 100:.1f}% of the covered pairs supported")
+        views = ev + ([('literature', F, covered)] if lg is not None else [])
+        if ev and len(views) >= 2:
+            # Latent class model (W calibrated along with the sources); the selection keeps the larger of the data and
+            # posterior probabilities: the sources add edges (missed ones included), never remove one (false
+            # negatives cost more than false positives)
+            W_post, fit = latent_class_probabilities(net['W'], ns, views,
+                                                     {'literature': literature_weight,
+                                                      **{n_: link_weight for n_, _, _ in ev}})
+            W = np.maximum(net['W'], W_post)
+            net.update(W=W, W_data=net['W'], W_posterior=W_post, **({'F': F} if lg is not None else {}))
+            if multi:  # same model on the edge probabilities of each sample
+                net['W_samples'] = np.stack([np.maximum(Ws, fit['apply'](Ws)) for Ws in net['W_samples']])
+            if verb:
+                print(f"[gene_selection] Latent class model of the edges (data, {len(views)} sources): prior "
+                      f"{fit['prior']:.4f}; P(edge | data alone) by bin of w (0, then quantile bins up to "
+                      f"{', '.join(f'{e:.2f}' for e in fit['bin_edges'])}): "
+                      f"{', '.join(f'{c:.3f}' for c in fit['calibration'])}")
+                for name in fit['sensitivity']:
+                    print(f"[gene_selection]   {name}: sensitivity {fit['sensitivity'][name]:.2f}, chance support "
+                          f"{fit['chance'][name] * 100:.1f}%")
+        else:
+            # One source: likelihood ratio calibrated on the data edge probabilities (W as soft labels)
+            if lg is not None:
+                W, lr = literature_probabilities(net['W'], ns, F, covered, literature_weight)
+                net.update(W=W, W_data=net['W'], F=F)
+                if multi:  # same literature reweighting of each sample (closure balance, edges per sample)
+                    net['W_samples'] = np.stack([literature_probabilities(Ws, ns, F, covered, literature_weight)[0]
+                                                 for Ws in net['W_samples']])
+                if verb:
+                    print(f"[gene_selection] Literature LR {lr[0]:.2f} (feasible) / {lr[1]:.2f} (infeasible)")
+            if ev:
+                W, lrs = link_probabilities(net['W'], net['W'], ns, ev, link_weight)
+                net.update(W=W, W_data=net['W'])
+                if multi:
+                    for name, F_m, cov_m in ev:
+                        net['W_samples'] = np.stack([reweight(Ws, ns, F_m, cov_m, lrs[name], link_weight)
+                                                     for Ws in net['W_samples']])
+                if verb:
+                    for name in lrs:
+                        print(f"[gene_selection] Links {name}: LR {lrs[name][0]:.2f} (supported) / {lrs[name][1]:.2f} "
+                              f"(not supported)")
         if verb:
             off = ~np.eye(len(net_genes), dtype=bool)
             print(f"[gene_selection] Edge probabilities: {np.mean(W[ns:, ns:][off] >= 0.5) * 100:.2f}% of gene edges "
                   f"with w >= 0.5, {np.mean(W[ns:, ns:][off] >= min_edge_prob) * 100:.2f}% with w >= {min_edge_prob}")
         # Variability floor of the other network genes, checked when the tree or the closure picks them:
         # a gene failing it is removed from the graph and the selection is redone
-        checked = {idx[g] for g in pool if g in idx}
+        checked = {idx[g] for g in pool + chrom if g in idx}  # chromatin genes: exempt
         rejected = []
         Wm, Cm = W.copy(), C.copy()
         Wsm = net['W_samples'].copy() if multi and 'W_samples' in net else None
@@ -804,13 +1008,13 @@ def select_genes(adata, queries, num_max_genes, n_query=20, n_entropy=10, stim=N
             print(f"[gene_selection] Warning: no literature, parameter budget ignored (budget {num_max_genes} genes)")
         if max_free_params and lg is not None:
             num_max_genes, res = _parameter_budget(steiner, lg, node_names, ns, max_free_params, len(required),
-                                                   len(net_genes), literature_depth, verb)
+                                                   len(net_genes), literature_depth, verb, extra_free_params)
         else:
             res = steiner(num_max_genes)
         chosen, parent, anchor, extra, closure = res
         if verb and nb_check:
             print(f"[gene_selection] Variability floor of the genes added by the tree or the closure: "
-                  f"{len(checked) - len({idx[g] for g in pool if g in idx})} checked, {len(rejected)} rejected")
+                  f"{len(checked) - len({idx[g] for g in pool + chrom if g in idx})} checked, {len(rejected)} rejected")
         sel = [node_names[v] for v in chosen]
         for v, u in parent.items():
             rows[node_names[v]] = dict(anchor_parent=node_names[u], anchoring=anchor[v], edge_prob=float(W[u, v]))
@@ -858,6 +1062,8 @@ def select_genes(adata, queries, num_max_genes, n_query=20, n_entropy=10, stim=N
                                 required=g in required, **rows.get(g, {})) for g in sel],
                           columns=['gene', 'role', 'group', 'required', 'anchor_parent', 'anchoring', 'edge_prob'])
     report['anchored'] = report['anchor_parent'].notna()
+    if len(chromatin):
+        report['chromatin_score'] = [float(chromatin[g]) if g in chromatin.index else np.nan for g in report['gene']]
     reg_by, regs = ([edges.get(g, ([], []))[k] for g in report['gene']] for k in (0, 1))
     report['n_regulators'] = [len(x) for x in reg_by]
     report['is_regulated_by'] = [fmt(x) for x in reg_by]
@@ -868,14 +1074,15 @@ def select_genes(adata, queries, num_max_genes, n_query=20, n_entropy=10, stim=N
         report['edge_samples'] = [', '.join(edge_samples.get(g, [])) for g in report['gene']]
     if len(pool):
         sig = (padj < 0.05) & (scores > 0)
-        report['DE_groups'] = [', '.join(sig.columns[sig.loc[g].values]) if g in sig.index else '' for g in report['gene']]
+        report['DE_groups'] = [', '.join(sig.columns[sig.loc[g].to_numpy(dtype=bool)]) if g in sig.index else ''
+                               for g in report['gene']]
     if verb:
         r = report['role']
         print(f"[gene_selection] Selected {len(sel)} genes (budget {num_max_genes}): {(r == 'query').sum()} queries, "
-              f"{(r == 'driver').sum()} fate drivers, "
+              f"{(r == 'driver').sum()} fate drivers, " + (f"{(r == 'chromatin').sum()} chromatin genes, " if chrom else "") +
               f"{(r == 'entropy').sum()} entropy genes, {(r == 'steiner').sum()} Steiner genes, "
               f"{(r == 'regulator').sum()} growth genes (regulators, redundant paths) "
-              f"({int((~report['required'] & r.isin(['query', 'entropy', 'driver'])).sum())} extra terminals); "
+              f"({int((~report['required'] & r.isin(['query', 'entropy', 'driver', 'chromatin'])).sum())} extra terminals); "
               f"{int((~report['anchored'] & report['required']).sum())} required terminals not anchored to the stimuli")
         if net is not None:
             print(f"[gene_selection] Edges inside the selection (w >= {report_edge_prob}"
@@ -902,10 +1109,11 @@ def free_parameters(prior, ns):
     return int((prior > 0).sum() + ns * prior.shape[0])
 
 
-def _parameter_budget(steiner, lg, node_names, ns, max_free_params, n_required, n_genes, depth, verb):
+def _parameter_budget(steiner, lg, node_names, ns, max_free_params, n_required, n_genes, depth, verb, extra=None):
     """
     Largest gene budget whose Steiner selection has at most max_free_params free parameters under
-    its literature prior (bisection; the count grows roughly as budget^2 x allowed share).
+    its literature prior, plus extra(selected names) if given (chromatin network) (bisection; the count grows roughly
+    as budget^2 x allowed share).
     Returns (budget, steiner result).
     """
     cache = {}
@@ -914,7 +1122,7 @@ def _parameter_budget(steiner, lg, node_names, ns, max_free_params, n_required, 
         if B not in cache:
             res = steiner(B)
             sel = [node_names[v] for v in res[0]]
-            cache[B] = (free_parameters(lg.prior(sel, depth), ns), len(sel), res)
+            cache[B] = (free_parameters(lg.prior(sel, depth), ns) + (int(extra(sel)) if extra else 0), len(sel), res)
         return cache[B]
 
     lo, hi = n_required + 1, min(n_genes, int(np.ceil(np.sqrt(max_free_params))) * 3)
@@ -959,7 +1167,8 @@ def _literature(names, species, use, resources, verb):
 
 def proliferation_markers(adata, n, use_depth=False, anchors=None, exclude=(), label_key='cell_type_proliferation',
                           cell_type_keys=('cell_type_proliferation', 'cell_type'), group_keys=('dataset_id', 'time'),
-                          max_cells=20000, max_corr=0.8, n_pool=60, seed=0, verb=True):
+                          max_cells=20000, max_corr=0.8, n_pool=60, seed=0, verb=True, rate_key='proliferation_net_rate',
+                          pool=None, name='Proliferation markers'):
     """
     n genes always selected so that the proliferation MLP R(P) can tell the proliferation states of the cells apart:
     ceil(n / 2) that best separate the labels of obs[label_key] (one indicator per label, taken in turn), the others
@@ -969,8 +1178,9 @@ def proliferation_markers(adata, n, use_depth=False, anchors=None, exclude=(), l
     mostly cell-cycle genes, which follow the labels (e.g. quiescent / proliferative) less well. Genes are ranked by
     |correlation| of log1p(counts, / depth factor with use_depth) with each target within (sample, time) groups (no
     batch or time trend), then kept greedily when correlated below max_corr with those already kept (non-redundant).
-    exclude: genes already forced. Mitochondrial and ribosomal genes are left out. Returns (genes, description) —
-    ([], reason) when nothing applies.
+    exclude: genes already forced. Mitochondrial and ribosomal genes are left out. rate_key: obs column of the rate
+    target (e.g. 'proliferation_death_rate' for death markers, with label_key None and cell_type_keys ()); pool: the
+    candidate genes (None: all). Returns (genes, description) — ([], reason) when nothing applies.
     """
     import scipy.sparse
     if n <= 0:
@@ -979,16 +1189,16 @@ def proliferation_markers(adata, n, use_depth=False, anchors=None, exclude=(), l
     rng = np.random.default_rng(seed)
     # Targets: label indicators, and the net rate (or the most proliferative type)
     labels = []
-    if label_key in obs:
+    if label_key and label_key in obs:
         lab = obs[label_key].astype(str).to_numpy()
         cats = sorted(set(lab))
         if len(cats) >= 2:
             labels = [(f"{label_key}={c}", (lab == c).astype(float)) for c in (cats if len(cats) > 2 else cats[:1])]
     rate, what_rate = None, ''
-    if 'proliferation_net_rate' in obs:
-        r = obs['proliferation_net_rate'].to_numpy(dtype=float)
+    if rate_key and rate_key in obs:
+        r = obs[rate_key].to_numpy(dtype=float)
         if np.isfinite(r).all() and np.nanstd(r) > 0:
-            rate, what_rate = r, 'net rate'
+            rate, what_rate = r, rate_key.replace('proliferation_', '').replace('_', ' ')
     if rate is None:
         key = next((k for k in cell_type_keys if k in obs), None)
         if key is not None:
@@ -1005,6 +1215,8 @@ def proliferation_markers(adata, n, use_depth=False, anchors=None, exclude=(), l
     up = np.char.upper(names)
     ok_gene = ~(np.char.startswith(up, 'MT-') | np.char.startswith(up, 'RPL') | np.char.startswith(up, 'RPS')
                 | np.isin(names, list(exclude)))
+    if pool is not None:
+        ok_gene &= np.isin(names, list(pool))
     rows = np.arange(adata.n_obs) if adata.n_obs <= max_cells else np.sort(rng.choice(adata.n_obs, max_cells, replace=False))
     X = adata.X[rows]
     X = scipy.sparse.csr_matrix(X) if not scipy.sparse.issparse(X) else X.tocsr()
@@ -1064,5 +1276,5 @@ def proliferation_markers(adata, n, use_depth=False, anchors=None, exclude=(), l
     what = (f"labels of obs['{label_key}']" if labels else '') + (' + ' if labels and rate is not None else '') + \
         (f"prior {what_rate}" if rate is not None else '')
     if verb:
-        print(f"[gene_selection] Proliferation markers ({what}, within (sample, time), non-redundant): " + ', '.join(why))
+        print(f"[gene_selection] {name} ({what}, within (sample, time), non-redundant): " + ', '.join(why))
     return genes, what

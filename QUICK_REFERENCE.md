@@ -20,11 +20,11 @@ cardamomot run /path/to/project --default
 
 ### Full pipeline (direct arguments)
 ```bash
-cardamomot pipeline -i /path/to/project --stimulus 1 --prior 1 --mean-forcing 0.5
-./run.sh /path/to/project 1 1 0.5          # same, positional
+cardamomot pipeline -i /path/to/project --stimulus 1 --prior 1
+./run.sh /path/to/project 1 1              # same, positional
 ```
 - Only the hard-to-calibrate parameters are options, in this order: `--stimulus`, `--prior`,
-  `--mean-forcing`, `--force-basins`, `--temporal-basins` (absent or -1 = workbook value, else default)
+  `--force-basins`, `--temporal-basins` (absent or -1 = workbook value, else default)
 - Everything else (split, train_rate, select_genes, build_prior_network, estimate_proliferation_rates,
   run_test, simulate_perturbations, simulate_with_proliferation, species...) is set in the
   `model_parameters` sheet of `Data/CardamomOT_inputs.xlsx` (default of `CardamomOT/model/base.py`)
@@ -32,7 +32,7 @@ cardamomot pipeline -i /path/to/project --stimulus 1 --prior 1 --mean-forcing 0.
 
 ### Individual Steps (Debugging/Advanced)
 ```bash
-cardamomot step infer_mixture -i /path/to/project --mean-forcing 0.5
+cardamomot step infer_mixture -i /path/to/project
 ```
 - Run a single analysis step
 - Useful for debugging or re-running specific steps
@@ -108,9 +108,8 @@ my_project/
 | Input path | `-i` (1) | required | Project directory |
 | Stimulus | `--stimulus` (2) | 1.0 | Stimulus edge penalisation in [0, 1] |
 | Prior | `--prior` (3) | 1.0 | Weight of edges absent from the literature prior (0 = hard mask) |
-| Mean forcing | `--mean-forcing` (4) | 0.5 | Mean-forcing intensity of the NB mixture |
-| Force basins | `--force-basins` (5) | 1.0 | Basin weights kept from the mixture in the network fit |
-| Temporal basins | `--temporal-basins` (6) | 1 | Basin weights per timepoint (0/1) |
+| Force basins | `--force-basins` (4) | 1.0 | Basin weights kept from the mixture in the network fit |
+| Temporal basins | `--temporal-basins` (5) | 1 | Basin weights per timepoint (0/1) |
 | Split, genes, steps... | workbook | see `base.py` | `split`, `train_rate`, `select_genes`, `num_max_genes`, `run_test`... |
 
 ## Help and Information

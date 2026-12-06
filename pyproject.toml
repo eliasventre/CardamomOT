@@ -50,6 +50,10 @@ dependencies = [
 cardamomot = "CardamomOT.cli:main"
 
 [project.optional-dependencies]
+multiome = [
+    "mudata>=0.3",
+    "muon>=0.2",  # standard ATAC TF-IDF / LSI and weighted nearest neighbours of the report
+]
 cli = [
     "questionary>=1.10",
     "pyyaml>=5.4",

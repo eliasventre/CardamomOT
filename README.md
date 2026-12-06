@@ -84,7 +84,7 @@ my_project/
 - `data.obs['cell_type_proliferation']` / `data.obs['cell_type_transition']`: groupings matching the rows of sheet `proliferation_rates` (optional anchor of the literature estimate) / sheet `transition_rates` (structures the OT). They may differ; if only one of the two is defined it is used for both, and if neither is defined `cell_type` is used
 
 
-**Optional run inputs: `Data/CardamomOT_inputs.xlsx`.** All optional information steering a run (genes of interest, stimulus schedules and targets, in-silico perturbations, timepoints, proliferation anchors, transition rates…) lives in one Excel workbook that you fill yourself: copy the template `CardamomOT_inputs.xlsx` of the repository root into `Data/` (readme sheet + one sheet per input; hover the header cells for their meaning). Without workbook, or with empty cells, the defaults of CardamomOT apply; the workbook is never modified by the pipeline, and text files of `Data/` are not read. Large numeric arrays (`reference_network.csv`, `basal_init`/`basal_ref`, `inter_init`/`inter_ref`, `inter_simul_ref`) stay files in `Data/`. At each run the workbook is exported to `cardamomOT/inputs/` (internal files read by the steps, not to be edited). The sheet `model_parameters` fixes model parameters for the project (`parameter` / `value` / `description`, grouped by use — pipeline steps first —, the description being the comment of `CardamomOT/model/base.py`; the frequently changed parameters are listed with an empty value): a filled value replaces the default of `base.py`, and is itself overridden by the command-line options of the pipeline (`--stimulus`, `--prior`, `--mean-forcing`, `--force-basins`, `--temporal-basins`); an empty value keeps the default. The first parameter, `CardamomOT_method`, chooses the method: `temporal` (default, time series) or `stat` (CardamomOT-stat, stationary snapshot of each sample; chosen automatically when `obs` has no `time`). **Inference stimuli:** the row `sample_id = all` of `perturbation_inference` gives, for each stimulus of `stimulus_inference_schedule`, its possible targets (`STIMk`) and its effects on the net proliferation rate (`RATEk`: `cell_type:delta`, added to the rate of `proliferation_rates` which is then the rate without stimulus, or `gene_list:delta` on an mRNA signature score), scaled by the stimulus value: the proliferation MLP learns the rate without stimulus and the simulations add the effect back with `stimulus_simulation_schedule`, so that other treatment schedules can be simulated (see docs/advanced.md). **Per-sample schedules and validation samples:** schedule rows with a `sample_id` give that sample its own schedule (inference, simulation, test); a sample marked `remove_from_inference` in `perturbation_inference` is held out entirely and predicted by `infer_test` from its `reference_sample` with its `stimulus_test_schedule` (report section 6). Samples described in the workbook but absent from the data are ignored with a warning.
+**Optional run inputs: `Data/CardamomOT_inputs.xlsx`.** All optional information steering a run (genes of interest, stimulus schedules and targets, in-silico perturbations, timepoints, proliferation anchors, transition rates…) lives in one Excel workbook that you fill yourself: copy the template `CardamomOT_inputs.xlsx` of the repository root into `Data/` (readme sheet + one sheet per input; hover the header cells for their meaning). Without workbook, or with empty cells, the defaults of CardamomOT apply; the workbook is never modified by the pipeline, and text files of `Data/` are not read. Large numeric arrays (`reference_network.csv`, `basal_init`/`basal_ref`, `inter_init`/`inter_ref`, `inter_simul_ref`) stay files in `Data/`. At each run the workbook is exported to `cardamomOT/inputs/` (internal files read by the steps, not to be edited). The sheet `model_parameters` fixes model parameters for the project (`parameter` / `value` / `description`, grouped by use — pipeline steps first —, the description being the comment of `CardamomOT/model/base.py`; the frequently changed parameters are listed with an empty value): a filled value replaces the default of `base.py`, and is itself overridden by the command-line options of the pipeline (`--stimulus`, `--prior`, `--force-basins`, `--temporal-basins`); an empty value keeps the default. The first parameter, `CardamomOT_method`, chooses the method: `temporal` (default, time series) or `stat` (CardamomOT-stat, stationary snapshot of each sample; chosen automatically when `obs` has no `time`). **Inference stimuli:** the row `sample_id = all` of `perturbation_inference` gives, for each stimulus of `stimulus_inference_schedule`, its possible targets (`STIMk`) and its effects on the net proliferation rate (`RATEk`: `cell_type:delta`, added to the rate of `proliferation_rates` which is then the rate without stimulus, or `gene_list:delta` on an mRNA signature score), scaled by the stimulus value: the proliferation MLP learns the rate without stimulus and the simulations add the effect back with `stimulus_simulation_schedule`, so that other treatment schedules can be simulated (see docs/advanced.md). **Per-sample schedules and validation samples:** schedule rows with a `sample_id` give that sample its own schedule (inference, simulation, test); a sample marked `remove_from_inference` in `perturbation_inference` is held out entirely and predicted by `infer_test` from its `reference_sample` with its `stimulus_test_schedule` (report section 6). Samples described in the workbook but absent from the data are ignored with a warning.
 ### 3. Run the full analysis
 
 #### Full pipeline (recommended for beginners)
@@ -94,9 +94,9 @@ my_project/
 conda activate cardamom_env
 
 # Run the full pipeline (only -i is required)
-python -m CardamomOT.cli pipeline -i my_project --stimulus 1 --prior 1 --mean-forcing 0.5
+python -m CardamomOT.cli pipeline -i my_project --stimulus 1 --prior 1
 # or, equivalently (positional, in this order; empty or -1 = workbook value / default)
-./run.sh my_project 1 1 0.5
+./run.sh my_project 1 1
 ```
 
 **Command-line parameters: only the hard-to-calibrate ones.**
@@ -106,9 +106,8 @@ python -m CardamomOT.cli pipeline -i my_project --stimulus 1 --prior 1 --mean-fo
 | `-i my_project` | 1 (required) | — | path to your project directory |
 | `--stimulus` | 2 | `stimulus` (`1.0`) | stimulus edge penalization (`0`–`1`) |
 | `--prior` | 3 | `prior_network_pen` (`1.0`) | weight of the edges absent from the literature prior (`0` = hard constraint, `1` = prior ignored) |
-| `--mean-forcing` | 4 | `mean_forcing_em` (`1.0`) | mean-forcing intensity of the CEM masses of the NB mixture (only with `hard_em`, off by default) |
-| `--force-basins` | 5 | `force_basins` (`1.0`) | preservation of the basin weights in the network inference (`0`–`1`) |
-| `--temporal-basins` | 6 | `temporal_basins` (`1`) | temporal consistency of the basins (`0` or `1`) |
+| `--force-basins` | 4 | `force_basins` (`1.0`) | preservation of the basin weights in the network inference (`0`–`1`) |
+| `--temporal-basins` | 5 | `temporal_basins` (`1`) | temporal consistency of the basins (`0` or `1`) |
 
 **Everything else is a parameter of `NetworkModel`** (`CardamomOT/model/base.py`), fixed per project in the
 `model_parameters` sheet of `Data/CardamomOT_inputs.xlsx` (empty value = default of `base.py`). Precedence:
@@ -158,7 +157,7 @@ python -m CardamomOT.cli step select_genes            -i my_project --prior 1   
 python -m CardamomOT.cli step run_classical_OT        -i my_project   # if run_classical_OT (default): WOT-style analysis, every gene
 python -m CardamomOT.cli step build_reference_network -i my_project   # if build_prior_network and the selection did not use the literature
 python -m CardamomOT.cli step get_degradation_rates   -i my_project
-python -m CardamomOT.cli step infer_mixture           -i my_project --mean-forcing 0.5
+python -m CardamomOT.cli step infer_mixture           -i my_project
 python -m CardamomOT.cli step check_mixture_to_data   -i my_project
 python -m CardamomOT.cli step infer_network_structure -i my_project --stimulus 1 --prior 1 --force-basins 1 --temporal-basins 1
 python -m CardamomOT.cli step infer_network_simul     -i my_project --stimulus 1 --prior 1
@@ -277,10 +276,10 @@ Controls how strongly the **prior interaction graph** (`ref_network.csv`) penali
 
 #### `--force-basins` (model default `1.0`) and `--temporal-basins` (model default `1`)
 
-`force_basins` (float in `[0, 1]`) controls, during the network inference, how strongly the basin weights of each gene stay those of the NB mixture (`1.0`) rather than the posteriors of the current trajectories (`0.0`); `temporal_basins` (0 or 1) applies this per timepoint. They are used by `infer_network_structure.py` and `infer_test.py`; `--mean-forcing` (`mean_forcing_em`) is used by `infer_mixture.py`, only with `hard_em = True`: by default, neither the hard EM (`hard_em = False`) nor the soft EM (`max_iter_softEM = 0`) of the NB mixture runs, and `mean_forcing_em` and `preserve_mean_values` have no effect.
+`force_basins` (float in `[0, 1]`) controls, during the network inference, how strongly the basin weights of each gene stay those of the NB mixture (`1.0`) rather than the posteriors of the current trajectories (`0.0`); `temporal_basins` (0 or 1) applies this per timepoint. They are used by `infer_mixture.py` (initial basins), `infer_network_structure.py` and `infer_test.py`.
 
 ```bash
-./run.sh experimental_datasets/Kameneva 1.0 1.0 0.5 0.5 0   # relaxed basin weights, not per timepoint
+./run.sh experimental_datasets/Kameneva 1.0 1.0 0.5 0   # relaxed basin weights, not per timepoint
 ```
 
 **Scripts using `--stimulus` / `--prior`:** `infer_network_structure.py`, `infer_network_simul.py`, `check_sim_to_data.py`, `infer_test.py`, `check_test_to_train.py`, `check_KOV_to_sim.py`, `report_results.py` (and `--prior` alone: `select_genes.py`, gene budget with a hard prior). Output file names embed `stimulus` and `prior` values (e.g. `adata_sim_stim1.0_prior0.5.h5ad`) so runs with different settings are kept separate.

@@ -203,7 +203,7 @@ def hill_ratio(x, m):
 def feature(p, phi, kappa, pbar, thresh, m):
     """phi(p) of a regulator of level p for the phi family phi (kappa, pbar, thresh: scale, high-mode level and
     threshold of the regulator; m: Hill coefficient of the target); the families linear in theta only (exact
-    Herbach: herbach_psi)."""
+    Herbach: sigma_input)."""
     if phi == PHI_LOG:
         return pbar * np.log1p(max(p, 0.0) / kappa) / np.log1p(pbar / kappa)
     if phi == PHI_HERBACH_APPROX:
@@ -220,18 +220,6 @@ def herbach_theta(delta, lbar):
     psi(t, Pbar / s) = delta, i.e. t = log((1 + xbar^m) e^delta - 1) - lbar (floored at the repression bound)."""
     u = max(delta + np.logaddexp(0.0, lbar), HERBACH_U_MIN)
     return u + np.log(-np.expm1(-u)) - lbar
-
-
-@njit(cache=True)
-def herbach_psi(theta, p, thresh, pbar, m):
-    """Contribution psi(t, x) = log((1 + e^t x^m) / (1 + x^m)) of a regulator of level p to the logit of a Herbach
-    target (x = p / thresh, m its Hill coefficient), t = herbach_theta(theta pbar, .): theta pbar at p = pbar, 0 at
-    p = 0."""
-    if p <= 0.0:
-        return 0.0
-    lx = m * np.log(p / thresh)
-    t = herbach_theta(theta * pbar, m * np.log(pbar / thresh))
-    return np.logaddexp(0.0, t + lx) - np.logaddexp(0.0, lx)
 
 
 @njit(cache=True)
@@ -272,53 +260,97 @@ def edge_constants(theta_inter, spec):
 
 
 @njit(cache=True)
-def sigma_input(theta_basal, theta_inter, prot, logp, j, spec, c1, c2):
-    """Input z_j of sigma for target j at the protein state prot (G,), logp = log(prot) where positive, c1 / c2 the
-    constants of the edges (edge_constants)."""
+def edge_lists(theta_inter):
+    """Regulators of each target (column of theta_inter (G, Gm1)) in CSC form: ptr (Gm1 + 1,), idx (nnz,) the rows g
+    with theta[g, j] != 0, increasing; sigma_input loops on them only (O(nnz) instead of O(G Gm1) per state)."""
+    G, Gm1 = theta_inter.shape
+    ptr = np.zeros(Gm1 + 1, np.int64)
+    for j in range(Gm1):
+        n = 0
+        for g in range(G):
+            if theta_inter[g, j] != 0.0:
+                n += 1
+        ptr[j + 1] = ptr[j] + n
+    idx = np.empty(ptr[Gm1], np.int64)
+    for j in range(Gm1):
+        e = ptr[j]
+        for g in range(G):
+            if theta_inter[g, j] != 0.0:
+                idx[e] = g
+                e += 1
+    return ptr, idx
+
+
+@njit(cache=True)
+def _log_rows(spec, ptr, idx, G):
+    """Regulators whose log is read: those of the exact / approximate Herbach targets."""
+    need = np.zeros(G, np.bool_)
+    for j in range(ptr.shape[0] - 1):
+        phi = spec[j, SPEC_PHI]
+        if phi == PHI_HERBACH or phi == PHI_HERBACH_APPROX:
+            for e in range(ptr[j], ptr[j + 1]):
+                need[idx[e]] = True
+    return np.flatnonzero(need)
+
+
+@njit(cache=True)
+def sigma_consts(theta_inter, spec):
+    """Constants of sigma for the network theta_inter, independent of the cells (computed once per network): its
+    edge lists (edge_lists), the edge constants (edge_constants, dummies without spec) and the regulators whose log is
+    read (_log_rows, none without spec). Returns (ptr, idx, c1, c2, logs)."""
+    ptr, idx = edge_lists(theta_inter)
+    if spec is None:
+        return ptr, idx, np.zeros((1, 1)), np.zeros((1, 1)), np.zeros(0, np.int64)
+    c1, c2 = edge_constants(theta_inter, spec)
+    return ptr, idx, c1, c2, _log_rows(spec, ptr, idx, theta_inter.shape[0])
+
+
+@njit(cache=True)
+def sigma_input(theta_basal, theta_inter, prot, logp, j, spec, c1, c2, ptr, idx):
+    """Input z_j of sigma for target j at the protein state prot (G,), logp = log(prot) where positive (read on the
+    regulators of the Herbach targets only), c1 / c2 the constants of the edges (edge_constants), ptr / idx the
+    regulators of each target (edge_lists): only the edges of target j are visited."""
     z = theta_basal[j]
     if spec is not None:
         phi = spec[j, SPEC_PHI]
         if phi == PHI_HERBACH:  # psi(t, x) = log((1 + e^t x^m) / (1 + x^m)) = log1p((e^t - 1) h), h = x^m / (1 + x^m)
             m = spec[j, SPEC_M]
-            for g in range(prot.shape[0]):
+            for e in range(ptr[j], ptr[j + 1]):
+                g = idx[e]
                 if c1[g, j] != 0.0 and prot[g] > 0.0:
                     z += np.log1p(c1[g, j] / (1.0 + np.exp(-m * (logp[g] - c2[g, j]))))
             return z
         if phi == PHI_HERBACH_APPROX:  # theta Pbar h(x) / h(xbar), h(x) = x^m / (1 + x^m)
             m = spec[j, SPEC_M]
-            for g in range(prot.shape[0]):
+            for e in range(ptr[j], ptr[j + 1]):
+                g = idx[e]
                 if c1[g, j] != 0.0 and prot[g] > 0.0:
                     z += c1[g, j] / (1.0 + np.exp(-m * (logp[g] - c2[g, j])))
             return z
         if phi != PHI_IDENTITY:
-            for g in range(prot.shape[0]):
-                if theta_inter[g, j] != 0.0:
-                    z += feature(prot[g], phi, spec[g, SPEC_KAPPA], spec[g, SPEC_PBAR], spec[g, SPEC_THRESH],
-                                 spec[j, SPEC_M]) * theta_inter[g, j]
+            for e in range(ptr[j], ptr[j + 1]):
+                g = idx[e]
+                z += feature(prot[g], phi, spec[g, SPEC_KAPPA], spec[g, SPEC_PBAR], spec[g, SPEC_THRESH],
+                             spec[j, SPEC_M]) * theta_inter[g, j]
             return z
-    for g in range(prot.shape[0]):
-        if theta_inter[g, j] != 0.0:
-            z += prot[g] * theta_inter[g, j]
+    for e in range(ptr[j], ptr[j + 1]):
+        g = idx[e]
+        z += prot[g] * theta_inter[g, j]
     return z
 
 
 @njit(cache=True)
-def sigma_pairs(theta_basal, theta_inter, y_prot, spec=None):
-    """(1 - sigma, sigma) (n_cells, Gm1, 2) per cell and gene (basal (Gm1,), inter (G, Gm1), y_prot (n_cells, G))."""
+def sigma_rows(theta_basal, theta_inter, y_prot, spec, ptr, idx, c1, c2, logs):
+    """(1 - sigma, sigma) (n_cells, Gm1, 2) of the states y_prot (n_cells, G) with the constants of sigma_consts."""
     n_cells = y_prot.shape[0]
     Gm1 = theta_basal.shape[0]
-    G = y_prot.shape[1]
     result = np.empty((n_cells, Gm1, 2))
-    if spec is None:
-        c1, c2 = np.zeros((1, 1)), np.zeros((1, 1))
-    else:
-        c1, c2 = edge_constants(theta_inter, spec)
-    logp = np.zeros(G)
+    logp = np.zeros(y_prot.shape[1])
     for i in range(n_cells):
-        for g in range(G):
+        for g in logs:
             logp[g] = np.log(y_prot[i, g]) if y_prot[i, g] > 0.0 else 0.0
         for j in range(Gm1):
-            z = sigma_input(theta_basal, theta_inter, y_prot[i], logp, j, spec, c1, c2)
+            z = sigma_input(theta_basal, theta_inter, y_prot[i], logp, j, spec, c1, c2, ptr, idx)
             if spec is None:
                 s0, s1 = logistic_pair(z)
             else:
@@ -326,6 +358,13 @@ def sigma_pairs(theta_basal, theta_inter, y_prot, spec=None):
             result[i, j, 0] = s0
             result[i, j, 1] = s1
     return result
+
+
+@njit(cache=True)
+def sigma_pairs(theta_basal, theta_inter, y_prot, spec=None):
+    """(1 - sigma, sigma) (n_cells, Gm1, 2) per cell and gene (basal (Gm1,), inter (G, Gm1), y_prot (n_cells, G))."""
+    ptr, idx, c1, c2, logs = sigma_consts(theta_inter, spec)
+    return sigma_rows(theta_basal, theta_inter, y_prot, spec, ptr, idx, c1, c2, logs)
 
 
 @njit(cache=True)
@@ -340,20 +379,27 @@ def k_high(kz, j):
 
 @njit(fastmath=True, parallel=True, cache=True)
 def kon_matrix(y_prot, kz, theta_inter, theta_basal, spec=None):
-    """kon (n_cells, Gm1) = k_low (1 - sigma) + k_high sigma, k_low the lowest mode and k_high the highest."""
-    sigma = sigma_pairs(theta_basal, theta_inter, y_prot, spec)
-    out = np.zeros(sigma.shape[:2])
-    for i in prange(sigma.shape[0]):
-        for j in prange(sigma.shape[1]):
-            out[i, j] += kz[j, 0] * sigma[i, j, 0]
-            out[i, j] += k_high(kz, j) * sigma[i, j, 1]
+    """kon (n_cells, Gm1) = k_low (1 - sigma) + k_high sigma, k_low the lowest mode and k_high the highest; the cells
+    in parallel blocks, the constants of sigma computed once."""
+    ptr, idx, c1, c2, logs = sigma_consts(theta_inter, spec)
+    n, Gm1 = y_prot.shape[0], theta_basal.shape[0]
+    out = np.zeros((n, Gm1))
+    block = 64
+    for b in prange((n + block - 1) // block):
+        lo, hi = b * block, min(n, (b + 1) * block)
+        sigma = sigma_rows(theta_basal, theta_inter, y_prot[lo:hi], spec, ptr, idx, c1, c2, logs)
+        for i in range(hi - lo):
+            for j in range(Gm1):
+                out[lo + i, j] += kz[j, 0] * sigma[i, j, 0]
+                out[lo + i, j] += k_high(kz, j) * sigma[i, j, 1]
     return out
 
 
 @njit(cache=True)
-def kon_last(y_prot, kz, theta_inter, theta_basal, spec=None):
-    """kon (Gm1,) of the last row of y_prot (simulators)."""
-    result = sigma_pairs(theta_basal, theta_inter, y_prot[-1:], spec)
+def kon_last(y_prot, kz, theta_inter, theta_basal, spec, sc):
+    """kon (Gm1,) of the last row of y_prot (simulators); sc: sigma_consts of (theta_inter, spec), once per simulation."""
+    ptr, idx, c1, c2, logs = sc
+    result = sigma_rows(theta_basal, theta_inter, y_prot[-1:], spec, ptr, idx, c1, c2, logs)
     res = np.zeros(theta_basal.shape[0])
     for j in range(theta_basal.shape[0]):
         res[j] += kz[j, 0] * result[0, j, 0]
@@ -362,10 +408,11 @@ def kon_last(y_prot, kz, theta_inter, theta_basal, spec=None):
 
 
 @njit(cache=True)
-def kon_last_gated(y_prot, kz, theta_inter, theta_basal, cbar, spec=None):
+def kon_last_gated(y_prot, kz, theta_inter, theta_basal, cbar, spec, sc):
     """kon_last with the regulated part gated by cbar: k_low + (k_high - k_low) cbar sigma, written so that
     cbar = 1 gives kon_last bit for bit."""
-    result = sigma_pairs(theta_basal, theta_inter, y_prot[-1:], spec)
+    ptr, idx, c1, c2, logs = sc
+    result = sigma_rows(theta_basal, theta_inter, y_prot[-1:], spec, ptr, idx, c1, c2, logs)
     res = np.zeros(theta_basal.shape[0])
     for j in range(theta_basal.shape[0]):
         s1 = result[0, j, 1]
@@ -375,26 +422,21 @@ def kon_last_gated(y_prot, kz, theta_inter, theta_basal, cbar, spec=None):
 
 
 @njit(cache=True)
-def kon_upper_bound(pmax, ks, inter, basal, ns=1, spec=None):
-    """Sum over the genes of an upper bound of kon along the flow: positive interactions at pmax (phi and the link
-    increasing)."""
-    G = pmax.shape[0]
-    tot = 0.0
-    for j in range(ns, basal.shape[0]):
-        phi = PHI_IDENTITY if spec is None else spec[j, SPEC_PHI]
-        z = basal[j]
-        for g in range(G):
-            if inter[g, j] > 0:
-                if phi == PHI_HERBACH:  # psi increasing in the regulator for theta > 0
-                    z += herbach_psi(inter[g, j], pmax[g], 0.5 if spec is None else spec[j, N_SPEC + g],
-                                     1.0 if spec is None else spec[g, SPEC_PBAR], START_M if spec is None else spec[j, SPEC_M])
-                else:
-                    z += feature(pmax[g], phi, 1.0 if spec is None else spec[g, SPEC_KAPPA],
-                                 1.0 if spec is None else spec[g, SPEC_PBAR], 0.5 if spec is None else spec[g, SPEC_THRESH],
-                                 START_M if spec is None else spec[j, SPEC_M]) * inter[g, j]
-        sig = logistic_pair(z)[1] if spec is None else link_pair(z, spec[j, SPEC_LINK])[1]
-        tot += (1 - sig) * ks[j, 0] + sig * k_high(ks, j) + 1e-10  # precision margin
-    return tot
+def kon_one(prot, kz, theta_inter, theta_basal, j, cbar_j, spec, c1, c2, ptr, idx):
+    """kon of target j at the protein state prot (G,), its regulated part gated by cbar_j (1 without chromatin, then
+    kon_last bit for bit); c1, c2 the edge constants of spec (edge_constants), dummies without spec; ptr, idx the
+    regulators of each target (edge_lists): O(regulators of j). At most k_high."""
+    if spec is None:
+        z = sigma_input(theta_basal, theta_inter, prot, prot, j, spec, c1, c2, ptr, idx)
+        s0, s1 = logistic_pair(z)
+    else:
+        logp = np.zeros(prot.shape[0])
+        for e in range(ptr[j], ptr[j + 1]):
+            g = idx[e]
+            logp[g] = np.log(prot[g]) if prot[g] > 0.0 else 0.0
+        z = sigma_input(theta_basal, theta_inter, prot, logp, j, spec, c1, c2, ptr, idx)
+        s0, s1 = link_pair(z, spec[j, SPEC_LINK])
+    return kz[j, 0] * (s0 + (1.0 - cbar_j) * s1) + k_high(kz, j) * (cbar_j * s1)
 
 
 def sigma_torch(P, theta, basal, s, spec=None, all_edges=False):
@@ -444,23 +486,81 @@ def sigma_torch(P, theta, basal, s, spec=None, all_edges=False):
 
 
 # --- Chromatin opening function sigma_c (independent of the GRN sigma) ---
-# sigma_c_r = logistic(Zc_r), Zc_r = basal_c_r + sum_g inter_c[g, r] P_g. spec_c (R, N_SPEC_CHROM) (model_learning_chrom;
-# None = every region logistic): spec_c[r, 0] family of region r (CHROM_LOGISTIC only for now).
-CHROM_LOGISTIC = 0
-N_SPEC_CHROM = 1
+# sigma_c_r = logistic(Zc_r), Zc_r = basal_c_r + sum_g inter_c[g, r] phi_r(P_g). spec_c (model_learning_chrom; None =
+# every region logistic of a linear input): rows r < R, (phi, link, m) of region r (the phi families of the GRN linear
+# in theta: PHI_IDENTITY, PHI_LOG, PHI_HERBACH_APPROX; m its Hill coefficient); rows R + g, (kappa, Pbar, threshold) of
+# gene g as a regulator (those of the GRN). (R, N_SPEC_CHROM) zeros: every region identity.
+CHROM_LOGISTIC = PHI_IDENTITY
+N_SPEC_CHROM = 3
 
 
 def default_spec_chrom(R):
-    """Spec of R regions, all logistic."""
+    """Spec of R regions, all logistic of a linear input."""
     return np.zeros((R, N_SPEC_CHROM))
+
+
+def chrom_spec(fams, kappa, pbar, thresh):
+    """spec_c of the regions of families fams (R, 3) = (phi, link, m), regulators of parameters kappa, pbar, thresh
+    (G,)."""
+    fams = np.asarray(fams, dtype=float)
+    regs = np.stack([np.asarray(kappa, float), np.asarray(pbar, float), np.asarray(thresh, float)], axis=1)
+    return np.concatenate([fams, regs], axis=0)
+
+
+def chrom_features(X, r, spec_c):
+    """phi_r of the regulator levels X (..., G) of region r (spec_c None or identity: X)."""
+    if spec_c is None or int(spec_c[r, 0]) == PHI_IDENTITY:
+        return X
+    G = X.shape[-1]
+    R = spec_c.shape[0] - G
+    kappa, pbar, thresh = spec_c[R:, 0], spec_c[R:, 1], spec_c[R:, 2]
+    phi, m = int(spec_c[r, 0]), float(spec_c[r, 2])
+    P = np.maximum(np.asarray(X, dtype=float), 0.0)
+    if phi == PHI_LOG:
+        return pbar * np.log1p(P / kappa) / np.log1p(pbar / kappa)
+    if phi == PHI_HERBACH_APPROX:
+        h = lambda x: x ** m / (1.0 + x ** m)
+        return pbar * h(P / thresh) / h(pbar / thresh)
+    raise ValueError("chromatin opening function: phi families linear in theta only")
+
+
+@njit(cache=True)
+def chrom_input(P, inter_c, basal_c, r, spec_c):
+    """Zc_r at the protein state P (G,) (spec_c (0, N_SPEC_CHROM) or identity rows: linear input)."""
+    z = basal_c[r]
+    G = P.shape[0]
+    if spec_c.shape[0] <= r or spec_c[r, 0] == PHI_IDENTITY:
+        for g in range(G):
+            z += P[g] * inter_c[g, r]
+        return z
+    R = spec_c.shape[0] - G
+    phi, m = spec_c[r, 0], spec_c[r, 2]
+    for g in range(G):
+        th = inter_c[g, r]
+        if th != 0.0:
+            z += th * feature(P[g], phi, spec_c[R + g, 0], spec_c[R + g, 1], spec_c[R + g, 2], m)
+    return z
+
+
+@njit(cache=True)
+def chrom_input_edges(P, inter_c, basal_c, r, spec_c, ptr, idx):
+    """chrom_input on the regulators of region r only (ptr, idx: edge_lists of inter_c)."""
+    z = basal_c[r]
+    if spec_c.shape[0] <= r or spec_c[r, 0] == PHI_IDENTITY:
+        for e in range(ptr[r], ptr[r + 1]):
+            z += P[idx[e]] * inter_c[idx[e], r]
+        return z
+    R = spec_c.shape[0] - P.shape[0]
+    phi, m = spec_c[r, 0], spec_c[r, 2]
+    for e in range(ptr[r], ptr[r + 1]):
+        g = idx[e]
+        z += inter_c[g, r] * feature(P[g], phi, spec_c[R + g, 0], spec_c[R + g, 1], spec_c[R + g, 2], m)
+    return z
 
 
 @njit(cache=True)
 def chrom_open_pair(P, inter_c, basal_c, r, spec_c=None):
     """(1 - sigma_c, sigma_c) of region r at the protein state P (G,): closing / opening fractions (mirror rates)."""
-    if spec_c is not None and spec_c[r, 0] != CHROM_LOGISTIC:
-        raise ValueError("unknown family of the chromatin opening function")
-    z = basal_c[r]
-    for g in range(P.shape[0]):
-        z += P[g] * inter_c[g, r]
-    return logistic_pair(z)
+    if spec_c is None:
+        return logistic_pair(chrom_input(P, inter_c, basal_c, r, np.zeros((0, N_SPEC_CHROM))))
+    return logistic_pair(chrom_input(P, inter_c, basal_c, r, spec_c))

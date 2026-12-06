@@ -15,6 +15,8 @@ Output files:
     - cardamom/data_prot_simul.npy: simulated protein abundance
     - cardamom/data_kon_simul.npy: simulated bursting events
     - cardamom/simulation_times.npy: timepoints used for simulation
+    - cardamom/data_mrna_simul.npy (simulation_mrnas_direct): explicit mRNA counts
+    - cardamom/data_chrom_simul.npy (chromatin): accessibility of each allele of each region (N * T, A, R)
 """
 import sys; sys.path += ['../']
 import numpy as np
@@ -102,7 +104,7 @@ def load_simulation_model(p, opts, adata, tag='[simulate_network]'):
         model.kon_beta = np.load(os.path.join(p, 'cardamomOT', 'data_kon_beta.npy'))
         model.ratios = prm['ratios']
         model.load_state_rates(os.path.join(p, 'cardamomOT'))  # birth / death of the states (dilution)
-        model.load_prot_factor(os.path.join(p, 'cardamomOT'))  # proteins in the units of the refined network
+        model.load_prot_ref(os.path.join(p, 'cardamomOT'))  # unitary reference proteins of the simulations, if any
         valid_path = os.path.join(p, 'cardamomOT', 'data_traj_valid.npy')  # observed trajectory states
         model.traj_valid = np.load(valid_path) if os.path.exists(valid_path) else None
         model.load_chromatin(os.path.join(p, 'cardamomOT'))  # chromatin regions, if any

@@ -16,7 +16,6 @@ data:
 # Mixture model inference
 mixture:
   enabled: true
-  mean_forcing: 0.5  # Balance between mean preservation and likelihood
 
 # Gene selection
 selection:

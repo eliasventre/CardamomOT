@@ -32,6 +32,7 @@ CardamomOT combines optimal transport and mechanistic modelling to jointly infer
 - **Kinetic parameters** (burst frequencies, degradation rates) from the marginal distributions at each time point
 - **Gene regulatory interactions** using an optimal-transport trajectory that aligns consecutive snapshots
 - **Stochastic simulations** of the inferred network for in-silico perturbation experiments
+- **Chromatin accessibility** (multiome data, optional): regions that gate their genes, a chromatin network that opens and closes them, and their speeds (see *Advanced features*, Multiome)
 
 ```{tip}
 **Project settings.** Download the empty workbook [`CardamomOT_inputs.xlsx`](https://github.com/eliasventre/CardamomOT/blob/main/CardamomOT_inputs.xlsx) (root of the repository),

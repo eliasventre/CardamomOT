@@ -17,7 +17,6 @@ cardamomot pipeline \
     -i experimental_datasets/Kameneva \
     --stimulus 1.0 \
     --prior 1.0 \
-    --mean-forcing 0.5 \
     --force-basins 1.0 \
     --temporal-basins 1
 ```

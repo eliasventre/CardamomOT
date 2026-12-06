@@ -348,7 +348,7 @@ class ProliferationAnchor:
         self.dt_groups = {k: torch.tensor([float(self.D[g[0]]) for g in gs], dtype=torch.float32)
                           for k, gs in self.groups.items()}
         self.lambda_mass, self.lambda_split, self.n_mass = float(lambda_mass), float(lambda_split), int(n_mass)
-        self.rng = np.random.default_rng(seed + 1)
+        self.rng = np.random.default_rng(None if seed is None else seed + 1)  # seed None: not seeded
 
     def init_model(self, model):
         """Input standardisation (training paths) and output scales (mean prior birth and death) of a new MLP; the

@@ -20,6 +20,8 @@ literature is not queried. With build_prior_network and a hard prior (--prior 0,
 if --prior is not given), the literature prior is built along: the gene budget is set so that it leaves
 model.max_free_params free network parameters, and it is written to cardamomOT/ref_network.csv (otherwise
 build_reference_network builds the prior after the selection).
+Multiome (multiome = True): the selection is the same, on the RNA only; select_regions.py then chooses the peaks of the
+selected genes, and build_reference_network.py the prior of the chromatin network.
 
 Required input files:
     - Data/data.h5ad: input count matrix, with obs['time'] and obs['split'] (split_dataset.py)
@@ -126,6 +128,58 @@ def proliferation_markers(p, model, ad_sel, exclude=()):
     if not genes:
         print(f"[select_genes] Warning: no proliferation marker forced ({what}); the proliferation MLP may not "
               "separate dividing and arrested cells")
+    return genes
+
+
+def growth_gene_sets(p, model, names):
+    """Genes the proliferation rates may read (MLP inputs, nearest trajectory states), among names: (proliferation
+    signature, death signature, user markers) — the signatures of get_proliferation_rates (gene lists
+    proliferation_signatures / death_signatures, else the built-in ones of the species) and the gene list
+    proliferation_markers (markers of the proliferation states)."""
+    from CardamomOT import find_data_file
+    from CardamomOT.tools.estimate_proliferation import signature_gene_sets
+    species = str(model.species).strip().lower()
+    if species not in ('human', 'mouse'):
+        from CardamomOT.inference.halflife_db import detect_species
+        species = detect_species(list(names))[0]
+    lists = {}
+    for key in ('proliferation_signatures', 'death_signatures', 'proliferation_markers'):
+        path = find_data_file(input_dir(p), key)
+        lists[key] = read_gene_list(path) if path is not None else None
+    prolif, death = signature_gene_sets(species, lists['proliferation_signatures'], lists['death_signatures'])
+    present = set(map(str, names))
+    users = [g for g in (lists['proliferation_markers'] or []) if g in present]
+    return prolif & present, death & present, users
+
+
+def death_markers(p, model, ad_sel, exclude=()):
+    """Death markers always selected when the proliferation is modelled: n_death_markers genes of the death signature
+    (growth_gene_sets) best predicting the death rate of the cells (obs['proliferation_death_rate'], else the mean
+    log1p signature expression), within (sample, time), non-redundant (gene_selection.proliferation_markers)."""
+    n = int(getattr(model, 'n_death_markers', 0) or 0)
+    if n <= 0 or not (model.protein_dilution or model.simulate_with_proliferation):
+        return []
+    from CardamomOT.inference.gene_selection import proliferation_markers as markers
+    _, death, _ = growth_gene_sets(p, model, ad_sel.var_names)
+    if not death:
+        print("[select_genes] Warning: no gene of the death signature in the data: no death marker forced")
+        return []
+    key = 'proliferation_death_rate'
+    if key not in ad_sel.obs or not np.nanstd(ad_sel.obs[key].to_numpy(dtype=float)) > 0:
+        # Signature score: mean log1p(counts, / depth factor) of the death genes
+        import scipy.sparse
+        X = ad_sel[:, sorted(death)].X
+        X = X.toarray() if scipy.sparse.issparse(X) else np.asarray(X, dtype=float)
+        if model.use_depth_factor and 'depth_factor' in ad_sel.obs:
+            X = X / ad_sel.obs['depth_factor'].to_numpy(dtype=float)[:, None]
+        ad_sel = ad_sel.copy()
+        key = '_death_score'
+        ad_sel.obs[key] = np.log1p(X).mean(axis=1)
+    genes, what = markers(ad_sel, n, use_depth=bool(model.use_depth_factor), exclude=exclude, label_key=None,
+                          cell_type_keys=(), rate_key=key, pool=death, name='Death markers',
+                          seed=0 if model.seed is None else int(model.seed))
+    if not genes:
+        print(f"[select_genes] Warning: no death marker forced ({what})")
     return genes
 
 
@@ -239,9 +293,16 @@ def main(argv):
         def run(ad_sel, combo, drivers):
             """select_genes on the cells ad_sel (sample_combination combo, fate drivers)."""
             markers = proliferation_markers(p, model, ad_sel, perturbed)
+            # Death markers and the user's markers of the proliferation states (gene list proliferation_markers)
+            markers += death_markers(p, model, ad_sel, perturbed + markers)
+            markers += [g for g in growth_gene_sets(p, model, ad_sel.var_names)[2] if g not in set(perturbed + markers)]
+            # Groups of the round robins: the cell types, and the proliferation states (cell_type_proliferation) when
+            # labelled, so that each of them gets marker genes too
+            ct_keys = [k for k in dict.fromkeys([resolve_cell_type_obs(ad_sel, 'selection'), 'cell_type_proliferation'])
+                       if k is not None and k in ad_sel.obs]
             return select_genes(
                 ad_sel, queries, model.num_max_genes, n_query=model.n_query_genes, n_entropy=model.n_entropy_genes,
-                stim=stim_at(np.sort(np.unique(ad_sel.obs['time'].values))), cell_type_key=resolve_cell_type_obs(ad_sel, 'selection'),
+                stim=stim_at(np.sort(np.unique(ad_sel.obs['time'].values))), cell_type_key=ct_keys or None,
                 n_hvg=model.n_hvg_selection, n_top_entropy=model.n_top_entropy, n_cells_entropy=model.n_cells_entropy,
                 network_method=model.network_method, network_params=model.network_method_params,
                 project_path=p, k_in=model.k_in_steiner, k_stim=model.k_stim_steiner,
@@ -328,7 +389,8 @@ def main(argv):
             res = trajectory_preservation(adata, genes_list_final, d['Z'].astype(float), full, d['transported'],
                                           bool(model.use_depth_factor), int(model.classical_ot_max_cells),
                                           0 if model.seed is None else int(model.seed), project=p,
-                                          transition_weight=float(model.transition_constraint_weight))
+                                          transition_weight=float(model.transition_constraint_weight),
+                                          cost_scaling=model.ot_cost_scaling, cost_clip=float(model.ot_cost_clip))
             res['network_method'] = model.network_method
             # Capacity of the selection to predict the fates of the classical OT (cells before the last time)
             fate_path = os.path.join(p, 'cardamomOT', 'classical_OT', 'fate.npz')
@@ -362,6 +424,23 @@ def main(argv):
         else:
             print("[select_genes] Classical OT outputs of other cells: trajectory preservation not computed")
 
+    # Genes read by the proliferation rates: signatures of get_proliferation_rates (proliferation, death), markers
+    # forced by the selection (n_proliferation_markers, n_death_markers) and the user's (gene list proliferation_markers)
+    m_cfg = configure(NetworkModel_beta(adata.shape[1], n_stimuli=n_inference_stimuli(input_dir(p))), opts)
+    sig_p, sig_d, users = growth_gene_sets(p, m_cfg, genes_list_final)
+    rep_path = os.path.join(p, 'cardamomOT', 'gene_selection_report.csv')
+    forced_m = set()
+    if os.path.exists(rep_path):
+        rep = pd.read_csv(rep_path)
+        if 'role' in rep:
+            forced_m = set(rep.loc[rep['role'] == 'marker', rep.columns[0]].astype(str))
+    growth = sorted((sig_p | sig_d | set(users) | forced_m) & set(genes_list_final))
+    print(f"[select_genes] Genes read by the proliferation rates ({len(growth)} of {len(genes_list_final)}): "
+          f"{len(sig_p & set(growth))} of the proliferation signature, {len(sig_d & set(growth))} of the death signature, "
+          f"{len((forced_m | set(users)) & set(growth))} markers: {growth}")
+    if not growth:
+        print("[select_genes] Warning: no gene for the proliferation rates: they will read every gene")
+
     # Datasets restricted to the selected genes
     outputs = {'full': inference, 'train': split == 'train', 'test': split == 'test'}
     try:
@@ -372,6 +451,8 @@ def main(argv):
                     os.remove(path)  # test cells of an earlier split
                 continue
             sub = adata[mask, genes_list_final].copy()
+            # Genes the proliferation rates read (MLP inputs, nearest trajectory states)
+            sub.var['growth_gene'] = sub.var_names.isin(growth)
             sub.uns.pop('condition_genes', None)
             if condition_sets is not None:
                 sub.uns['condition_genes'] = condition_sets  # genes of each network condition (union in var)

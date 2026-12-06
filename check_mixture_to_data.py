@@ -17,6 +17,8 @@ Required input files:
 
 Output files:
     - cardamomOT/adata_beta.h5ad: simulated data from mixture model
+    - cardamomOT/adata_atac_beta.h5ad (multiome): fragments of the regions of the model drawn from the joint basins
+      (chromatin_mixture.npz), at the capture set by capture_depth_for_representation
     - cardamomOT/identity_mixture.csv: cell-type identity kept by the mixture (obs['cell_type']; identity_diagnostic)
     - Check/mixture_vs_data/ directory: comparison plots
 """
@@ -138,6 +140,23 @@ def main(argv):
     mask_stage(adata_beta, adata)  # genes outside each sample's condition (select_genes_per_condition): 0
     adata_beta.write(os.path.join(p, 'cardamomOT', 'adata_beta.h5ad'))
     print(f"[check_mixture_to_data] Saved synthetic data to {os.path.join(p, 'cardamomOT', 'adata_beta.h5ad')}")
+
+    # Multiome: fragments of each cell drawn from the levels of its joint basin (u, c) of infer_mixture
+    from CardamomOT.multiome.fragments import run_fragments, region_levels, STREAM_MIXTURE
+    fr = run_fragments(p, list(adata.var_names), settings(opts))
+    if fr is not None:
+        from CardamomOT.multiome import load_joint_states
+        joint = load_joint_states(os.path.join(p, 'cardamomOT'), list(adata.var_names), ns)
+        lv = np.nan_to_num(region_levels(joint, fr.levels, fr.n_regions, np.arange(adata.n_obs)))
+        _, q_cells = fr.cells(adata.obs_names, adata.obs)
+        seed = settings(opts)._simulation_seed()
+        Y, f = fr.draw(lv, q_cells, seed, STREAM_MIXTURE)
+        obs_a = {k: adata_beta.obs[k].to_numpy() for k in ('time', 'dataset_id') if k in adata_beta.obs}
+        A = fr.adata(Y, obs_a, f)
+        A.obs_names = adata.obs_names.astype(str)
+        A.write(os.path.join(p, 'cardamomOT', 'adata_atac_beta.h5ad'))
+        print(f"[check_mixture_to_data] Saved the fragments of the mixture ({fr.n_regions} modules) to "
+              f"{os.path.join(p, 'cardamomOT', 'adata_atac_beta.h5ad')}")
 
     # Cell-type identity kept by the mixture vs the classifier's own limit on the real cells
     if 'cell_type' in adata.obs and adata.obs['cell_type'].nunique() > 1:

@@ -2,7 +2,7 @@
 Command-line options of the pipeline steps.
 
 A step takes only the project path (-i) and, among the hard-to-calibrate parameters (in this
-order: --stimulus, --prior, --mean-forcing, --force-basins, --temporal-basins), those it uses
+order: --stimulus, --prior, --force-basins, --temporal-basins), those it uses
 (STEP_OPTIONS). Everything else (split, gene selection, literature prior, test, perturbations,
 proliferation, species...) is a NetworkModel parameter (CardamomOT/model/base.py), fixed per project
 in the model_parameters sheet of Data/CardamomOT_inputs.xlsx.
@@ -19,7 +19,6 @@ from dataclasses import dataclass, field
 HARD_OPTIONS = {
     'stimulus': 'stimulus',
     'prior': 'prior_network_pen',
-    'mean-forcing': 'mean_forcing_em',
     'force-basins': 'force_basins',
     'temporal-basins': 'temporal_basins',
 }
@@ -27,13 +26,15 @@ HARD_OPTIONS = {
 # Hard-to-calibrate options used by each step (the others are not accepted)
 STEP_OPTIONS = {
     'estimate_cell_depth': (),
+    'estimate_atac_capture': (),
     'get_proliferation_rates': (),
     'split_dataset': (),
     'select_genes': ('prior',),
+    'select_regions': (),
     'run_classical_OT': (),
     'build_reference_network': (),
     'get_degradation_rates': (),
-    'infer_mixture': ('mean-forcing', 'force-basins', 'temporal-basins'),  # basins of the mixture: masses, per time
+    'infer_mixture': ('force-basins', 'temporal-basins'),  # basins of the mixture: masses, per time
     'check_mixture_to_data': (),
     'infer_network_structure': ('stimulus', 'prior', 'force-basins', 'temporal-basins'),
     'infer_network_simul': ('stimulus', 'prior'),
@@ -59,6 +60,10 @@ REMOVED_OPTIONS = {
     '--no-log': 'report_log1p', '--n-umap': 'report_n_umap',
 }
 
+# Former options without a parameter any more (error message only)
+DELETED_OPTIONS = {'--mean-forcing': 'the hard EM of the NB mixture was removed (the grids fit the modes from the '
+                                     'initialization)'}
+
 
 @dataclass
 class StepOptions:
@@ -66,6 +71,12 @@ class StepOptions:
     values: dict = field(default_factory=dict)    # NetworkModel attribute -> value given on the command line
     output: str = None                            # -o (report_results only)
     step: str = None                              # step being run (parse_step_options)
+
+
+def grn_prior_by_selection(cfg):
+    """True when select_genes builds the literature prior of the GRN itself (select_genes, literature_selection and a
+    hard prior, prior_network_pen = 0); otherwise build_reference_network builds it (with build_prior_network)."""
+    return bool(cfg.select_genes and cfg.literature_selection and cfg.prior_network_pen == 0)
 
 
 def parse_step_options(argv, step, doc=None, output=False):
@@ -77,7 +88,10 @@ def parse_step_options(argv, step, doc=None, output=False):
         opts, rest = getopt.getopt(argv, 'hi:' + ('o:' if output else ''), longs)
     except getopt.GetoptError as e:
         bad = next((a.split('=')[0] for a in argv if a.split('=')[0] in REMOVED_OPTIONS), None)
-        if bad:
+        gone = next((a.split('=')[0] for a in argv if a.split('=')[0] in DELETED_OPTIONS), None)
+        if gone:
+            print(f"{tag} Error: option {gone} was removed: {DELETED_OPTIONS[gone]}")
+        elif bad:
             print(f"{tag} Error: option {bad} was removed: set the parameter '{REMOVED_OPTIONS[bad]}' in the "
                   f"model_parameters sheet of Data/CardamomOT_inputs.xlsx (or its default in CardamomOT/model/base.py)")
         else:

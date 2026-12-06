@@ -1,34 +1,25 @@
 """
 mixture.py
 -----------
-Core routines for mixture model inference used in the CARDAMOM pipeline.
+NB mixture of each gene (infer_mixture, NetworkModel.core_binarization).
 
-This module contains functions for estimating negative-binomial mixture
-parameters, kinetics inference, and related utilities. It was originally
-ported from legacy scripts; the refactored version centralizes logging,
-adds type hints, and provides comprehensive documentation.
-
-Public functions include:
-
-* ``infer_mixture``        – primary routine for mixture parameter learning
-* ``infer_kinetics_temporal`` – estimate gamma-Poisson kinetics over time
-
-Auxiliary helpers and legacy utilities are retained for compatibility.
+* Initialisation: one NB per group of cells (times or cell types) with a common rate (group_init), giving the starts of
+  each number of modes (initial_modes), and the maximum likelihood of one NB (single_mode).
+* Continuous model of the counts: NB of the burst frequency k_low + (k_high - k_low) sigma on the levels of a grid
+  (modes and transitions) with weights per time (fit_grid_mixture), and its selection criteria (mixture_criterion).
 """
 
 import warnings
 from typing import Any
 
 import numpy as np
-from numpy import floating
-from scipy.special import expit, gammaln, logit, logsumexp, psi, polygamma, zeta
-from scipy.stats import nbinom
+from scipy.special import expit, gammaln, logit, logsumexp, psi, zeta
 from scipy.optimize import minimize
-import ot
+from scipy.sparse import csr_matrix
 
 from CardamomOT.logging import get_logger
 from .sampling import stratified_choice
-from .depth_model import burst_frequency, set_depth_model, nb_numpy_params
+from .depth_model import burst_frequency, set_depth_model
 
 # module-level logger
 logger = get_logger(__name__)
@@ -36,7 +27,7 @@ logger = get_logger(__name__)
 EPS = 1e-16
 
 # ---------------------------
-# Original utility functions (retained for initialization)
+# Initialisation: NB per group of cells
 # ---------------------------
 
 def estim_gamma_poisson(x, mod=0, a_init=0, b_init=0):
@@ -252,142 +243,73 @@ def intermediate_position(modes, kmin, kmax):
     return float(u[np.argmin(np.abs(u - 0.5))]) if len(u) else 0.5
 
 
-def infer_kinetics_preserve_mean_values_assignment(x, resp, seuil=0.01, a_init=None, b_init=None,
-                                   tol=1e-6, max_iter=100,  
-                                   damping=0.7, verb=False, s=None, floor=None, c_max=None) -> tuple[Any, Any]:
+def initialisation_cells(vect_t, n_cells=None, strata=None):
+    """Cells of the initialisation: at most n_cells per time (None: all), cell-type proportional within each time
+    (strata)."""
+    vect_t = np.asarray(vect_t)
+    if n_cells is None:
+        return np.arange(len(vect_t))
+    idx = [np.flatnonzero(vect_t == t) for t in np.unique(vect_t)]
+    return np.concatenate([stratified_choice(i, n_cells, None if strata is None else np.asarray(strata)[i])
+                           for i in idx])
+
+
+def initial_modes(x, vect_t, n_modes, vect_celltypes=None, seuil=0.01, s=None, c_max=None):
     """
-    Adapted version of ``infer_kinetics_temporal`` for EM when
-    *preserve_mean_values* assignments are used.
-
-    Analytically optimizes parameters ``a[0],...,a[K-1]`` and ``b`` (called
-    ``c`` in other parts of the code) by maximizing the weighted log-
-    likelihood under the provided responsibilities.
-
-    Parameters:
-    -----------
-    x : array (N,)
-        Observations (counts)
-    resp : array (N, K)
-        Responsibilities (probabilities of membership in each component)
-    seuil : float
-        Lower bound for ``a`` and ``b``
-    a_init : array (K,) or None
-        Initialization for ``a``
-    b_init : float or None
-        Initialization for ``b``
-    damping : float
-        Damping factor for Newton–Raphson (0 < damping <= 1);
-        smaller values increase stability at the cost of speed.
-    floor : float or None
-        Lower bound of ``a``; None: min(b / 2, max(a) / 100) (the CEM basins), a small value for the observation model.
-    c_max : float or None
-        Cap of ``b`` (None: 1 / seuil). Poisson-like components have their likelihood increasing towards b -> infinity
-        (a / b fixed): ``b`` is then fixed at c_max and the ``a`` fitted at that rate.
-
-    Returns:
-    --------
-    a : array (K,)
-        Optimal shape parameters (ks in our notation)
-    b : float
-        Common dispersion parameter (c in our notation)
+    Starts {K: (ks (K,), c)} of the mixture of one gene for each number of modes K in n_modes. Extreme modes of the
+    labelling (times or cell types) whose extreme modes are the most separated (group_init: one NB per group, common
+    rate c at most c_max), else of all the times; central modes evenly spaced, for three modes the mode of a group the
+    closest to their middle (intermediate_position); modes whose means do not differ by one count are moved apart to
+    quantiles of the counts. s: depth factors (parameters at the reference depth).
     """
-    x = np.asarray(x).reshape(-1)
-    resp = np.asarray(resp)
-    N, K = resp.shape
-    
-    # weighted counts per component
-    n = resp.sum(axis=0) + EPS  # (K,)
-    
-    # Initialisation
-    if a_init is None:
-        # initialize by weighted mean
-        a = np.zeros(K)
-        for k in range(K):
-            weighted_mean = np.sum(resp[:, k] * (x if s is None else x / s)) / n[k]
-            a[k] = max(seuil, weighted_mean)
+    x = np.asarray(x)
+    xr = x if s is None else x / s
+    init = group_init(x, [vect_t, vect_celltypes], seuil, s, c_max=c_max)
+    if init is None:
+        a, c = infer_kinetics_temporal(x, vect_t, seuil=seuil, max_iter=1e5, s=s, c_max=c_max)
+        kmin, kmax, groups = np.min(a), np.max(a), None
     else:
-        a = np.array(a_init).copy()
-    
-    if b_init is None:
-        b = 1.0
-    else:
-        b = float(b_init)
-    
-    # Moment equation for b on the raw counts (as the hard M-step): b = Σ_k a_k S_k / Σ_i r_ik x_i,
-    # S_k = Σ_i r_ik s_i (= n_k without depth factors)
-    sx: np.bool_ | float = max(np.sum(resp * x[:, None]), EPS)
-    w_b = n if s is None else resp.T @ np.asarray(s, dtype=float)
-    bf = s is not None and burst_frequency()
-    if not bf:
-        # Digamma terms of a count only depend on its value: responsibilities summed over the cells of each distinct count
-        vals, inv = np.unique(x, return_inverse=True)
-        W = np.stack([np.bincount(inv, weights=resp[:, k], minlength=len(vals)) for k in range(K)], axis=1)
-    
-    # Newton-Raphson with damping
-    iteration, conv_metric = 0, 0
-    b_fixed = False
-    
-    while (iteration == 0) or (iteration < max_iter and conv_metric > tol):
-        da = np.zeros(K)
-        
-        for k in range(K):
-            if a[k] > seuil * 0.1 and bf:  # shape a s_i per cell (depth_model 'burst_frequency')
-                r = a[k] * s
-                gradient = np.sum(resp[:, k] * s * (psi(x + r) - psi(r) + np.log(b) - np.log(1 + b)))
-                hessian = np.sum(resp[:, k] * s ** 2 * (polygamma(1, x + r) - polygamma(1, r)))
-            elif a[k] > seuil * 0.1:  # avoid divisions by zero
-                # z = a[k] + x for the distinct counts, weighted by the responsibilities of their cells
-                z = a[k] + vals
-                
-                # weighted gradient and Hessian by resp[:, k]
-                # weighted d/da log p(x|a,b)
-                p0 = W[:, k] @ psi(z)
-                p1: np.bool_ = W[:, k] @ polygamma(1, z)
-                
-                if s is None:
-                    gradient = n[k] * (np.log(b) - np.log(b + 1) - psi(a[k])) + p0
-                else:  # Σ_i r_ik log(b / (b + s_i))
-                    gradient = np.sum(resp[:, k] * (np.log(b) - np.log(b + s))) - n[k] * psi(a[k]) + p0
-                hessian = p1 - n[k] * polygamma(1, a[k])
-            if a[k] > seuil * 0.1:
-                # Newton step avec damping
-                if abs(hessian) != 0:
-                    da[k] = -damping * gradient / hessian
-                else:
-                    da[k] = 0.0
-        
-        a += np.maximum(da, -a)
-        if not b_fixed:
-            # Rate: moment (exact without depth or with burst_frequency), else its maximum of likelihood (depth 'mean')
-            b = np.sum(w_b * a) / sx if (s is None or bf) else _rate_mean_mle(resp @ a, x, s, b)
-            if c_max is not None and b > c_max:  # Poisson-like drift: rate fixed at its cap, a fitted at that rate
-                a *= c_max / b
-                b, b_fixed = c_max, True
-        
-        # convergence metric
-        conv_metric = np.max(np.abs(da))
-        iteration += 1
-        
-        # Safety check: break if b diverges
-        if (iteration > 100) and (b > 1/seuil or b < seuil): break
-    
-    # final checks
-    if (iteration == max_iter) or (conv_metric > tol):
-        if verb:
-            logger.warning("Soft kinetics: convergence warning (iter=%d, conv=%.2e, b=%.4f)", iteration, conv_metric, b)
-    
-    if np.any(a < 0) and verb:
-        logger.warning('WARNING: negative a detected, clipping')
-    if b <= 0 and verb:
-        logger.warning('WARNING: non-positive b')
-    
-    # Clipping final conservateur
-    b_old: Any | float = b
-    b = np.clip(b, seuil, 1/seuil if c_max is None else min(1/seuil, c_max))
-    a *= b/(b_old + EPS)
-    a = np.maximum(a, np.minimum(b/2, np.max(a)/100) if floor is None else floor)
-    
-    return a, b
+        kmin, kmax, c, _, _, groups = init
+    starts = {}
+    for K in n_modes:
+        ks = np.linspace(kmin, kmax, K)
+        if K == 3 and groups is not None:
+            ks[1] = kmin + (kmax - kmin) * intermediate_position(groups, kmin, kmax)
+        m, M, n = np.min(ks), np.max(ks), 1 / 2
+        while len(np.unique((ks / c).astype(int))) < K and n > 1 / x.size:
+            ks = np.linspace(min(m, np.quantile(seuil + xr * c, n)), max(M, np.quantile(seuil + xr * c, 1 - n)), K)
+            n /= 2
+        starts[K] = (np.maximum(ks, seuil * c).astype(float), float(c))  # a zero shape gives a NaN log-pmf
+    return starts
+
+
+def single_mode(x, seuil=0.01, s=None, c_max=None):
+    """Maximum likelihood (k, c) of one NB for all the cells, c in [seuil, min(1 / seuil, c_max)] (depth factors s): L-BFGS
+    on (log k, log c) over the distinct (count, depth) pairs, from the moments and from the Newton of
+    infer_kinetics_temporal (alone, the Newton can stop far from the maximum, or collapse to c = seuil)."""
+    x = np.asarray(x).astype(float)
+    sd = np.ones(len(x)) if s is None else np.asarray(s, dtype=float)
+    uk, mult = np.unique(np.stack([x, sd], axis=1), axis=0, return_counts=True)
+    X, su = uk[:, 0], uk[:, 1]
+    lgx, bf = gammaln(X + 1), s is not None and burst_frequency()
+    c_hi = 1.0 / seuil if c_max is None else min(1.0 / seuil, c_max)
+    bounds = [(np.log(1e-8), np.log(1e5)), (np.log(seuil), np.log(c_hi))]
+
+    def neg_ll(th):
+        k, c = np.exp(th)
+        r, rate = (k * su, c) if bf else (k, c / su)  # NB(k s_i, c) or NB(k, c / s_i)
+        lp = gammaln(X + r) - gammaln(r) - lgx + r * np.log(rate) - (X + r) * np.log1p(rate)
+        dk = (psi(X + r) - psi(r) + np.log(rate) - np.log1p(rate)) * (su if bf else 1.0)
+        dc = (r / rate - (X + r) / (1 + rate)) * (1.0 if bf else 1.0 / su)
+        return -np.sum(mult * lp), -np.array([np.sum(mult * dk) * k, np.sum(mult * dc) * c])
+
+    a0, b0 = estim_gamma_poisson(x if s is None else x / sd)
+    a1, b1 = infer_kinetics_temporal(x, np.zeros(len(x)), a_init=np.array([a0]), b_init=b0, seuil=seuil, max_iter=1e5,
+                                     s=s, c_max=c_max)
+    fits = [minimize(neg_ll, np.clip(np.log([max(k0, 1e-8), max(c0, 1e-8)]), *np.array(bounds).T), jac=True,
+                     method='L-BFGS-B', bounds=bounds) for k0, c0 in ((a0, b0), (a1[0], b1))]
+    k, c = np.exp(min(fits, key=lambda f: f.fun).x)
+    return float(k), float(c)
 
 
 def nb_logpmf_vectorized(x, ks, c, s=None):
@@ -426,404 +348,21 @@ def nb_logpmf_vectorized(x, ks, c, s=None):
             + K * ln_c - (X + K) * ln_1pc)
 
 
-def predict_resp(x, ks, c, pi=None, forcing=1.0, s=None) -> tuple[Any, Any]:
-        """
-        Compute the responsibilities.
-        """
-        n_components: int = len(ks)
-        if pi is not None and np.size(pi) != n_components:
-            # A size mismatch would silently broadcast resp to the wrong width.
-            logger.warning(
-                "predict_resp: pi has %d entries but ks has %d components; "
-                "falling back to a uniform pi", np.size(pi), n_components
-            )
-            pi = None
-        if pi is None:
-            pi = np.ones(n_components) / n_components
-        else:
-            if forcing < 1:
-                pi = pi * forcing + (np.ones(n_components) / n_components) * (1 - forcing)
-            pi = pi / (pi.sum() + EPS)
-
-        logpmf = nb_logpmf_vectorized(x, ks, c, s)
-
-        log_joint    = logpmf + np.log(pi + EPS)[None, :]
-        log_evidence = logsumexp(log_joint, axis=1, keepdims=True)
-        resp         = np.exp(log_joint - log_evidence)
-        resp         = np.clip(resp, EPS, 1.0)
-        resp        /= resp.sum(axis=1, keepdims=True)
-        return resp, log_joint
-
-
-def hard_em(data, n_components, ks_init, c_init, seuil, tol=1e-6, max_iter_loop=200,
-            vect_t=None, preserve_mean_values=0, mean_forcing=1.0, s=None, c_max=None):
-    """
-    Hard EM for a Negative Binomial mixture with temporal constraints.
-    
-    Parameters
-    ----------
-    mean_forcing : float
-        Weight of the temporal constraint (0 = no constraint, 1 = strict constraint)
-    c_max : float or None
-        Cap of the rate c of the M-steps (infer_kinetics_temporal)
-    """
-    
-    n_cells = data.size 
-    basins: np.ndarray[Any, np.dtype[Any]] = np.zeros(n_cells, dtype=int)
-    ks, c = ks_init.copy(), c_init
-    
-    # Initialisation
-    resp, log_proba = predict_resp(data, ks, c, s=s)
-    basins, pi = _assign_basins(resp, data, ks, c, vect_t, preserve_mean_values, n_components, mean_forcing,
-                                s=s)
-
-    if len(np.unique(basins)) < n_components:
-        basins, pi = _assign_basins(resp, data, ks, c, vect_t, 0, n_components, mean_forcing, s=s)
-    
-    log_likelihood_old = np.sum([log_proba[cell, basins[cell]] for cell in range(n_cells)])
-    
-    for it in range(max_iter_loop):
-        # M-step: update parameters
-        ks_new, c_new = infer_kinetics_temporal(data, basins, a_init=ks, b_init=c,
-                                                 seuil=seuil, max_iter=1e5, tol=tol, s=s, c_max=c_max)
-
-        if np.size(ks_new) != n_components:
-            # All cells collapsed into fewer basins, so ks shrank: keep the last consistent fit.
-            return ks, c, pi, basins
-
-        # E-step: reassign
-        resp_new, log_proba = predict_resp(
-            data, ks_new, c_new, pi=pi, forcing=mean_forcing, s=s
-            )
-        basins_new, pi_new = _assign_basins(resp_new, data, ks_new, c_new, 
-                                            vect_t, preserve_mean_values, 
-                                            n_components, mean_forcing, s=s)
-        
-        if len(np.unique(basins_new)) < n_components:
-            return ks, c, pi, basins
-        
-        # convergence check
-        if it:
-            log_likelihood_new = np.sum([log_proba[cell, basins_new[cell]] for cell in range(n_cells)])
-            if (log_likelihood_new - log_likelihood_old) < 1/max_iter_loop:
-                break
-            log_likelihood_old = log_likelihood_new
-        
-        ks, c, pi, basins = ks_new.copy(), c_new, pi_new.copy(), basins_new.copy()
-
-    return ks, c, pi, basins
-
-
-def _ot_assign(mu, nu, cost):
-    """Hard assignment of cells to basins with target masses nu by exact OT (EMD)."""
-    return np.argmax(ot.emd(mu, nu, cost, numItermax=int(1e7)), axis=1)
-
-
-def _assign_basins(resp, data, ks, c, vect_t, preserve_mean_values, n_components, mean_forcing, final=False,
-                   s=None):
-    """Assign cells to basins with optional temporal constraints."""
-    
-    n_cells = data.size
-
-    if not preserve_mean_values:
-        basins = np.argmax(resp, axis=1)
-        if final and vect_t is not None:  # masses per time, as with the temporal constraint
-            return basins, {t: resp[vect_t == t].sum(axis=0) / (resp[vect_t == t].sum() + EPS) for t in np.unique(vect_t)}
-        return basins, resp.sum(axis=0) / (resp.sum() + EPS)
-    
-    if vect_t is None:
-        mu = np.ones(n_cells) / n_cells
-        nu = _compute_nu_with_temporal_constraint(
-            resp, data, ks, c, n_components, mean_forcing, s=s
-        )
-        return _ot_assign(mu, nu, -np.log(resp)), nu
-    
-    # Soft clustering with temporal constraints
-    basins: np.ndarray[Any, np.dtype[Any]] = np.zeros(n_cells, dtype=int)
-    pi_final = {}
-    pi = np.zeros(n_components)
-    for t_i in np.unique(vect_t):
-        indices = (vect_t == t_i)
-        resp_i = resp[indices]
-        n_cells_i = np.sum(indices)
-        
-        # Uniform cell distribution
-        mu = np.ones(n_cells_i) / n_cells_i
-        
-        # Compute nu with temporal constraint
-        nu = _compute_nu_with_temporal_constraint(
-            resp_i, data[indices], ks, c, n_components, mean_forcing,
-            s=None if s is None else s[indices]
-        )
-        
-        # Transport optimal
-        basins[indices] = _ot_assign(mu, nu, -np.log(resp_i))
-        pi_final[t_i] = nu
-        pi += nu * n_cells_i / n_cells
-    
-    if final: return basins, pi_final
-    return basins, pi
-
-
-def _compute_nu_with_temporal_constraint(resp_i, data_t, ks, c, n_components, mean_forcing, s=None):
-    """
-    Compute the target distribution nu by balancing likelihood and a temporal
-    mean constraint.
-    
-    The temporal constraint enforces: sum_k (nu_k * ks_k / c) ≈ mean_t
-    """
-    # proportions based on the likelihood
-    nu_likelihood = np.sum(resp_i, axis=0)
-    nu_likelihood /= np.sum(nu_likelihood)
-    
-    # proportions based on the mean constraint
-    means_components = ks / c  # Moyenne de chaque NB
-    nu = _solve_mean_constraint(means_components, data_t, ks, c, nu_likelihood, n_components, mean_forcing,
-                                s=s)
-    nu = np.clip(nu, EPS, 1)  # avoid zero values
-    nu /= np.sum(nu)
-    
-    return nu
-
-
-def neg_log_likelihood_logits(logits, data, r, p):
-    # r[k], p: scalars, or per cell (depth factors: shapes r_k s_i, or p_i = c / (c + s_i))
-    """
-    logits : array (K,)
-    data   : array (n,)
-    r, p   : NB parameters (K,)
-    """
-    # softmax -> nu
-    logits = logits - np.max(logits)  # numerical stability
-    exp_logits = np.exp(logits)
-    nu = exp_logits / np.sum(exp_logits)
-
-    # log-probabilities of the mixture
-    log_probs = []
-    for k in range(len(nu)):
-        log_probs.append(
-            np.log(nu[k]) + nbinom.logpmf(data, r[k], p)
-        )
-
-    log_probs = np.vstack(log_probs)           # (K, n)
-    log_mix = np.logaddexp.reduce(log_probs, axis=0)
-
-    return -np.sum(log_mix)
-
-
-def compute_nu_star(
-    data,
-    r_components,
-    p_components,
-    nu_init=None,
-    method="L-BFGS-B"
-):
-    K: int = len(r_components)
-
-    # initialisation
-    if nu_init is not None and np.size(nu_init) != K:
-        logger.warning(
-            "compute_nu_star: nu_init has %d entries but %d components were "
-            "given; ignoring nu_init", np.size(nu_init), K
-        )
-        nu_init = None
-    if nu_init is None:
-        logits0 = np.zeros(K)
-    else:
-        nu_init = np.clip(nu_init, 1e-12, None)
-        nu_init = nu_init / nu_init.sum()
-        logits0 = np.log(nu_init)
-
-    res = minimize(
-        neg_log_likelihood_logits,
-        logits0,
-        args=(data, r_components, p_components),
-        method=method
-    )
-
-    # retrieval of nu*
-    logits_opt = res.x
-    logits_opt -= np.max(logits_opt)
-    nu_star = np.clip(np.exp(logits_opt), 1e-12, 1)
-    nu_star /= nu_star.sum()
-
-    return nu_star
-
-
-def ks_statistic(data_full, nu, ks, c, s=None, repet=3, n_cells_init=2000) -> float:
-    """KS distance to the uniform of the randomised PIT u_i = F_i(x_i - 1) + V_i P_i(x_i) of the counts, F_i the CDF of
-    the mixture nu of NB(ks, c) at the depth s_i of cell i (1 without depth factors), mean over repet draws on at most
-    n_cells_init cells. Uniform under the model even for discrete counts (comparing the ECDF at sorted counts with
-    the CDF would measure the largest atom, e.g. P(X = 0), through the ties) and for cells of different depths; its
-    noise floor is ~0.87 / sqrt(n cells)."""
-    data_full = np.asarray(data_full, dtype=float)
-    nu = np.asarray(nu, dtype=float)
-    n_cells = min(data_full.size, n_cells_init)
-    j = np.arange(1, n_cells + 1) / n_cells
-    stat = 0.0
-    for _ in range(repet):
-        idx = np.random.choice(data_full.size, n_cells, replace=False)
-        x = data_full[idx][:, None]
-        n_nb, p_nb = nb_numpy_params(np.asarray(ks, dtype=float)[None, :], c,
-                                     None if s is None else np.asarray(s, dtype=float)[idx][:, None])
-        lo, hi = nbinom.cdf(x - 1, n_nb, p_nb) @ nu, nbinom.cdf(x, n_nb, p_nb) @ nu
-        u = np.sort(lo + np.random.random(n_cells) * (hi - lo))
-        stat += max(np.max(j - u), np.max(u - (j - 1 / n_cells)))
-    return stat / repet
-
-
-def _solve_mean_constraint(means_components, data_t, ks, c, nu_init, n_components, mean_forcing, s=None):
-    """
-    while minimizing the distance to the uniform distribution_k) = target_mean
-    while minimizing the distance to the uniform distribution.
-    
-    Solves a constrained quadratic optimization problem.
-    """
-    # Depth factors: mean at the reference depth; NB per cell, shapes ks s_i ('burst_frequency') or p_i = c / (c + s_i)
-    mean_t = np.mean(data_t) if s is None else np.mean(data_t) / np.mean(s)  # ratio of means, as the M-step
-    r_cells = ks
-    if s is not None and burst_frequency():
-        r_cells, p_cells = np.asarray(ks, dtype=float)[:, None] * np.asarray(s, dtype=float)[None, :], c / (1 + c)
-    else:
-        p_cells = c / (1 + c) if s is None else c / (c + np.asarray(s, dtype=float))
-
-    # Size everything from the actual components, not a possibly stale n_components.
-    n_components = len(means_components)
-    if np.size(nu_init) != n_components:
-        nu_init = np.ones(n_components) / n_components
-
-    # Adjust the level of regularization
-    nu_star = compute_nu_star(data=data_t,
-                            r_components=r_cells,
-                            p_components=p_cells,
-                            nu_init=nu_init
-                            )
-    # Fit of the mixture: KS of the PIT of the counts, each cell at its depth
-    stat_KS = ks_statistic(data_t, nu_star, ks, c, s=s)
-    if mean_forcing > 0: alpha_reg = np.clip(stat_KS / mean_forcing, 0.0, 1.0)
-    else: alpha_reg = 1.0
-
-    # Likelihood term: maximum-likelihood masses (sums of posteriors are pulled toward uniform
-    # when components overlap, e.g. at zero counts of sparse genes)
-    nu_init = nu_star
-
-    # Objective function: distance to the uniform distribution
-    def objective(nu):
-        mean_pred = np.dot(nu, means_components)
-        mean_erreur = (mean_pred - mean_t) / (EPS + mean_t)
-        err = mean_erreur**2
-        return (1 - alpha_reg) * err + alpha_reg * np.sum((nu - nu_init)**2)
-    
-    # Constraint: sum = 1
-    def constraint_sum(nu):
-        return np.sum(nu) - 1
-    
-    constraints = [
-        {'type': 'eq', 'fun': constraint_sum}
-    ]
-    
-    bounds: list[tuple[int, int]] = [(0, 1) for _ in range(n_components)]
-    
-    result = minimize(objective, nu_init, method='SLSQP', 
-                     bounds=bounds, constraints=constraints)
-    
-    return result.x
-    
-
-def _masses_per_time(resp, vect_t):
-    """Masses (mean posteriors) of each time {time: (K,)}."""
-    return {t: resp[vect_t == t].mean(axis=0) for t in np.unique(vect_t)}
-
-
-def _log_masses_rows(masses, vect_t, n_cells, K):
-    """(N, K) log masses of each cell: per time (dict, vect_t) or global (K,)."""
-    if isinstance(masses, dict):
-        return np.stack([np.log(np.asarray(masses[t], dtype=float) + EPS) for t in vect_t])
-    return np.tile(np.log(np.asarray(masses, dtype=float) + EPS), (n_cells, 1))
-
-
-def em_vectorized_nb(x, ks_init, c_init, pi_init=None, max_iter=200, tol=1e-6, seuil=0.01,
-                     damping=0.7, verbose=False, s=None, vect_t=None, floor=None, c_max=None) -> Any:
-    """
-    EM for NB mixture with ANALYTICAL M-step via Newton-Raphson.
-    
-    Replaces moment-based estimates with direct optimization of the
-    weighted log-likelihood, as in :func:`infer_kinetics_temporal`. vect_t given: masses per time (the modes are
-    shared by the times, their weights are not), pi returned as their cell-weighted mean. c_max: cap of the rate c.
-    """
-    x = np.asarray(x).reshape(-1)
-    N: int = x.size
-    ks: np.ndarray[Any, np.dtype[Any]] = np.asarray(ks_init).astype(float).reshape(-1)
-    K: int = ks.size
-    c = float(c_init)
-    
-    if pi_init is None:
-        pi = np.ones(K) / K
-    else:
-        pi: np.ndarray[Any, np.dtype[Any]] = np.asarray(pi_init).astype(float).reshape(-1)
-        pi = pi / (pi.sum() + EPS)
-
-    loglik_old: float = -np.inf
-    resp = np.ones((N, K)) / K
-    masses = pi if vect_t is None else {t: pi for t in np.unique(vect_t)}
-
-    for it in range(max_iter):
-        # ==================
-        # E-STEP (unchanged)
-        # ==================
-        logpmf = nb_logpmf_vectorized(x, ks, c, s)
-
-        log_joint = logpmf + _log_masses_rows(masses, vect_t, N, K)
-        
-        log_evidence = logsumexp(log_joint, axis=1, keepdims=True)
-        resp = np.exp(log_joint - log_evidence)
-        resp = np.clip(resp, 1e-12, 1.0)
-        resp /= resp.sum(axis=1, keepdims=True)
-        
-        loglik = np.sum(log_evidence)
-
-        if verbose and it % 20 == 0:
-            logger.info("EM iter %d: loglik=%.4f, ks=%s, c=%.4f", it, loglik, ks, c)
-
-        # Convergence check
-        if np.isfinite(loglik_old) and abs(loglik - loglik_old) < tol:
-            if verbose:
-                logger.info("Converged at iteration %d", it)
-            break
-        loglik_old = loglik
-
-        # ==================
-        # M-STEP ANALYTIQUE
-        # ==================
-        
-        # 1) Update the masses (per time with vect_t)
-        Nk = resp.sum(axis=0) + EPS
-        pi = Nk / N
-        masses = pi if vect_t is None else _masses_per_time(resp, vect_t)
-
-        # 2) Update ks and c via analytical optimization
-        ks, c = infer_kinetics_preserve_mean_values_assignment(
-            x, resp, 
-            seuil=seuil,
-            a_init=ks, 
-            b_init=c,
-            tol=tol,
-            max_iter=1e5,  # Newton-Raphson sub-iterations
-            damping=damping,
-            verb=verbose,
-            s=s,
-            floor=floor,
-            c_max=c_max
-        )
-
-    # Final likelihood
-    final_logpmf = nb_logpmf_vectorized(x, ks, c, s)
-
-    final_joint = final_logpmf + _log_masses_rows(masses, vect_t, N, K)
-    final_logev = logsumexp(final_joint, axis=1)
-    final_loglik = np.sum(final_logev)
-
-    return ks, c, pi, resp, final_loglik
+def predict_resp(x, ks, c, pi=None, s=None) -> tuple[Any, Any]:
+    """Posteriors (N, K) of the NB modes ks (rate c, depth factors s) under the masses pi (None: uniform), and the log
+    joint (N, K)."""
+    n_components: int = len(ks)
+    if pi is not None and np.size(pi) != n_components:
+        # A size mismatch would silently broadcast resp to the wrong width.
+        logger.warning("predict_resp: pi has %d entries but ks has %d components; falling back to a uniform pi",
+                       np.size(pi), n_components)
+        pi = None
+    pi = np.ones(n_components) / n_components if pi is None else pi / (pi.sum() + EPS)
+    log_joint = nb_logpmf_vectorized(x, ks, c, s) + np.log(pi + EPS)[None, :]
+    resp = np.exp(log_joint - logsumexp(log_joint, axis=1, keepdims=True))
+    resp = np.clip(resp, EPS, 1.0)
+    resp /= resp.sum(axis=1, keepdims=True)
+    return resp, log_joint
 
 
 # Continuous model of the counts (max_grid_levels): sigma on the levels of [0, 1], two extremes and possibly a central
@@ -900,21 +439,91 @@ def transit_weights(masses, groups):
     return np.asarray(masses, dtype=float)[..., groups] / np.bincount(groups)[groups]
 
 
+# Masses of the transitions with central modes: 'adjacent' = one per interval; 'extremes' = one transition from the
+# lowest to the highest mode across the central ones (uniform on the logit scale over the whole range), so that a
+# central mode is only an accumulation on top of that continuum (choice of the number of modes)
+TRANSIT_SPANS = ('adjacent', 'extremes')
+
+
+def _interval_logit(border):
+    """Length on the logit scale of the interval between two modes (sigma_low, sigma_up), extremes at -/+ TRANSIT_EDGE."""
+    a, b = logit(np.clip(np.asarray(border, dtype=float), expit(-TRANSIT_EDGE), expit(TRANSIT_EDGE)))
+    return b - a
+
+
+def transit_basis(groups, borders, span='adjacent'):
+    """
+    Basis (n_rows, L) of the weights of the levels in groups (L,): one row per mode, one row per transition (groups in
+    borders {group: (sigma_low, sigma_up)}, the modes it joins) spread evenly on its levels (uniform on the logit scale
+    of sigma), rows in the order of the groups (first and last: the extreme modes). span 'extremes' with several
+    transitions: their levels share the row of one transition (at the place of the first), weighted by the logit
+    spacing of the levels of each interval. Weights of the levels = masses of the rows @ basis.
+    """
+    if span not in TRANSIT_SPANS:
+        raise ValueError(f"transition span {span!r} not in {TRANSIT_SPANS}")
+    groups = np.asarray(groups)
+    merged = span == 'extremes' and len(borders) > 1
+    rows = []
+    for gid in range(int(groups.max()) + 1):
+        if merged and gid in borders:
+            if gid != min(borders):
+                continue
+            members = sorted(borders)
+            idx = np.concatenate([np.flatnonzero(groups == k) for k in members])
+            sh = np.concatenate([np.full(np.sum(groups == k), _interval_logit(borders[k]) / (np.sum(groups == k) + 1))
+                                 for k in members])
+        else:
+            idx = np.flatnonzero(groups == gid)
+            sh = np.ones(len(idx))
+        r = np.zeros(len(groups))
+        r[idx] = sh / sh.sum()
+        rows.append(r)
+    return np.array(rows)
+
+
+def grid_basis(pos, n_transit, span='adjacent'):
+    """transit_basis of a grid of modes at positions pos (L,) with n_transit levels per interval (transit_groups), and
+    its groups."""
+    groups = transit_groups(len(pos), n_transit)
+    borders = {}
+    if n_transit:
+        for gid in range(1, int(groups.max()), 2):
+            idx = np.flatnonzero(groups == gid)
+            borders[gid] = (pos[idx[0] - 1], pos[idx[-1] + 1])
+    return transit_basis(groups, borders, span), groups
+
+
+def basis_weights(masses, basis, groups, span='adjacent'):
+    """Weights (..., L) of the levels from the masses (..., n_rows) of the rows of the basis (transit_weights on
+    adjacent intervals)."""
+    if span == 'adjacent':
+        return transit_weights(masses, groups)
+    return np.asarray(masses, dtype=float) @ basis
+
+
+def basis_counts(counts, basis):
+    """Expected counts (..., n_rows) of the rows of the basis from the counts (..., L) of the levels."""
+    return counts @ (basis > 0).T.astype(float)
+
+
 def grid_weights_fixed(x, vect_t, levels, c, s=None, n_em=500, tol=1e-7, transit=0):
     """Posteriors (N, L) and MAP weights per time {t: (L,)} of cells under fixed levels (continuous model), with transit
     transition levels per interval of the training (only the masses of the modes and transitions re-estimated)."""
     lp = nb_logpmf_vectorized(x, levels, c, s)
     resp, W = np.zeros_like(lp), {}
-    groups = transit_groups(lp.shape[1], transit)
-    onehot = np.eye(groups.max() + 1)[groups]  # (L, n_groups)
+    lv = np.asarray(levels, dtype=float)
+    pos = (lv - lv[0]) / (lv[-1] - lv[0]) if len(lv) > 1 and lv[-1] > lv[0] else np.zeros(len(lv))
+    basis, groups = grid_basis(pos, int(transit or 0))
     for t in np.unique(vect_t):
         rows = np.asarray(vect_t) == t
         L = np.exp(lp[rows] - lp[rows].max(axis=1, keepdims=True))
-        w = transit_weights(np.full(onehot.shape[1], 1.0 / onehot.shape[1]), groups)
+        m = np.full(len(basis), 1.0 / len(basis))
+        w = basis_weights(m, basis, groups)
         for _ in range(n_em):
             post = L * w
             post /= post.sum(axis=1, keepdims=True)
-            w_new = transit_weights(grid_weights_update(post.sum(axis=0) @ onehot), groups)
+            m = grid_weights_update(basis_counts(post.sum(axis=0), basis))
+            w_new = basis_weights(m, basis, groups)
             done = np.max(np.abs(w_new - w)) < tol
             w = w_new
             if done:
@@ -926,14 +535,16 @@ def grid_weights_fixed(x, vect_t, levels, c, s=None, n_em=500, tol=1e-7, transit
 
 
 def mixture_criterion(x, vect_t, levels, c, weights, s=None, criterion='icl', weights_per_time=False, transit=0,
-                      free_mid=True):
+                      free_mid=True, span='adjacent'):
     """
     Selection criterion of a NB mixture of burst frequencies levels (K,), rate c, weights per time {t: (K,)} (or
     common), with transit transition levels per interval between adjacent modes (transit_groups): BIC = -2 loglik +
-    p log n, p = min(M, 2) + 1 + (n_groups - 1) + M - 2, M modes (k_low, k_high, c; the masses of the modes and
-    transitions, counted once since the weights of the times are pulled together by their Dirichlet prior, or once per
-    time with weights_per_time; the positions of the M - 2 central modes, unless fixed: free_mid = False); ICL (Biernacki, Celeux and Govaert 2000) = BIC + 2
-    entropy of the posteriors of the modes and transitions, which penalises overlapping levels, so that a gene that
+    p log n, p = min(M, 2) + 1 + (M - 1) + M - 2, M modes (k_low, k_high, c; the masses of the modes, counted once since
+    the weights of the times are pulled together by their Dirichlet prior, or once per time with weights_per_time; the
+    positions of the M - 2 central modes, unless fixed: free_mid = False); the transitions cost nothing (always there,
+    nearly empty for a gene that does not switch: they must not penalise its modes); ICL (Biernacki, Celeux and
+    Govaert 2000) = BIC + 2 entropy of the posteriors of the modes and transitions (span 'extremes': the transitions as
+    one group, see TRANSIT_SPANS), which penalises overlapping levels, so that a gene that
     switches keeps two modes and levels are added only when the counts separate them; 'loglik': -2 loglik alone.
     Returns (criterion, posteriors).
     """
@@ -947,10 +558,13 @@ def mixture_criterion(x, vect_t, levels, c, weights, s=None, criterion='icl', we
     post = np.exp(lj - le)
     n_w = len(np.unique(vt)) if weights_per_time else 1
     groups = transit_groups(K, transit)
+    M = (K + int(transit or 0)) // (int(transit or 0) + 1)
+    if span == 'extremes' and transit and M > 2:  # one transition group across the central modes
+        groups = np.where(groups % 2 == 1, 1, groups)
+        groups = np.unique(groups, return_inverse=True)[1].reshape(-1)
     grouped = post @ np.eye(groups.max() + 1)[groups]
     ent = -np.sum(grouped * np.log(np.maximum(grouped, 1e-300)))
-    M = (K + int(transit or 0)) // (int(transit or 0) + 1)
-    p = min(M, 2) + 1 + max(M - 2, 0) * int(free_mid) + (grouped.shape[1] - 1) * n_w
+    p = min(M, 2) + 1 + max(M - 2, 0) * int(free_mid) + (M - 1) * n_w
     bic = float(-2 * np.sum(le) + p * np.log(len(x)))
     if criterion == 'loglik':
         return float(-2 * np.sum(le)), post
@@ -958,20 +572,25 @@ def mixture_criterion(x, vect_t, levels, c, weights, s=None, criterion='icl', we
 
 
 def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, n_em=300, tol=1e-8,
-                     depth_model=None, c_max=None, n_transit=0, mid=0.5, mean_max=None, free_mid=True):
+                     depth_model=None, c_max=None, n_transit=0, mid=0.5, mean_max=None, free_mid=True,
+                     span='adjacent', accel=True):
     """
     Continuous model of the counts of one gene, from the modes of a start (k_low, k_high, c, positions mid of the central
     modes): x ~ NB(k_low + (k_high - k_low) sigma_l, c) at the depth s of the cell (depth_model), with weights per time
     (grid_weights_update), by EM on the weights and on (k_low, k_high, c) (M-step by L-BFGS on their logarithms, k_low
-    floored at min(c / 2, k_high / 100) as in the CEM), on the distinct (time, count, depth) triples. n_grid = 2: the
+    floored at min(c / 2, k_high / 100) as in the initialization), on the distinct (time, count, depth) triples (M-step
+    from sums per distinct count when the shapes are shared by the cells: no depth factor or depth_model 'mean'). n_grid = 2: the
     extreme modes, sigma in {0, 1}. n_grid >= 3: n_grid - 2 central modes (stable intermediate states) at increasing
     positions sigma_m learned in the M-step (start mid, central_starts, within MIDDLE_POS_BOUNDS; free_mid = False:
     fixed at mid). n_transit > 0: the transitions between adjacent modes,
     n_transit levels in each interval (transit_levels, moving with the sigma_m), the mass of each transition per time spread
-    evenly on its levels (transit_weights). mean_max: upper bound of the mean k_high / c of the high mode at the
+    evenly on its levels (uniform on the logit scale, transit_basis), with central modes one mass per interval or one
+    across them (span, TRANSIT_SPANS). mean_max: upper bound of the mean k_high / c of the high mode at the
     reference depth (high_mode_bound), None: no bound. Returns (levels, c, weights {t: (L,)}, posteriors (N, L),
     n_transit), or None for a constant gene. depth_model: set in the process that runs the fit (parallel workers),
-    None: current setting. c_max: cap of the rate c (dispersion_max), None: 1 / seuil.
+    None: current setting. c_max: cap of the rate c (dispersion_max), None: 1 / seuil. The EM (at most n_em steps) stops
+    when its objective (log-likelihood + log prior of the masses) moves by less than tol (relative); accel: EM
+    accelerated by SQUAREM (same fixed points), else plain EM.
     """
     if depth_model is not None:
         set_depth_model(depth_model)
@@ -981,34 +600,71 @@ def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, 
     n_transit = int(n_transit or 0)
     J = max(int(n_grid) - 2, 0)
     free_mid = J > 0 and free_mid
+    span = span if J > 0 and n_transit else 'adjacent'
     mid = central_starts(mid, n_grid)
     sig_of = lambda th: transit_levels(n_grid, n_transit, th[3:] if free_mid else logit(mid))
     n_lev = len(sig_of(np.r_[0.0, 0.0, 0.0, logit(mid)])[0])
     groups = transit_groups(n_lev, n_transit)
-    onehot = np.eye(groups.max() + 1)[groups]  # (L, n_groups)
     times, t_cell = np.unique(np.asarray(vect_t), return_inverse=True)
     sd = np.ones(len(x)) if s is None else np.round(np.asarray(s, dtype=float), 3)
     uk, mult = np.unique(np.stack([t_cell, x.astype(float), sd], axis=1), axis=0, return_counts=True)
     ti, X, su = uk[:, 0].astype(int), uk[:, 1][:, None], uk[:, 2][:, None]
     bf = s is not None and burst_frequency()
+    lgx = gammaln(X + 1)  # constant term of the log-pmf
+    # Shapes shared by the cells (no depth factor, or depth_model 'mean'): the gamma and digamma terms only depend on the
+    # count and the level, computed once per distinct count
+    vals, xi = np.unique(X[:, 0], return_inverse=True)
+    vals, xi = vals[:, None], xi.reshape(-1)
 
-    def terms(th):
+    def terms(th, grad=False):
         kl, dk, cc = np.exp(th[:3])
         sg, dsg = sig_of(th)
         K = (kl + dk * sg)[None, :]
-        r = np.maximum(K * su if bf else np.broadcast_to(K, (len(X), n_lev)), 1e-12)
-        rate = cc if bf else cc / su
-        lp = gammaln(X + r) - gammaln(r) - gammaln(X + 1) + r * np.log(rate) - (X + r) * np.log1p(rate)
-        return lp, r, rate, kl, dk, cc, sg, dsg
+        if bf:  # shapes k s_i per cell
+            r = np.maximum(K * su, 1e-12)
+            lp = gammaln(X + r) - gammaln(r) - lgx + r * np.log(cc) - (X + r) * np.log1p(cc)
+            dpsi = psi(X + r) - psi(r) if grad else None
+            return lp, dpsi, r, cc, kl, dk, cc, sg, dsg
+        r, rate = np.maximum(K, 1e-12), cc / su
+        lp = (gammaln(vals + r) - gammaln(r))[xi] - lgx + r * np.log(rate) - (X + r) * np.log1p(rate)
+        dpsi = (psi(vals + r) - psi(r))[xi] if grad else None
+        return lp, dpsi, r, rate, kl, dk, cc, sg, dsg
 
     def neg_ll(th, R):
-        lp, r, rate, kl, dk, cc, sg, dsg = terms(th)
-        dK = -R * (psi(X + r) - psi(r) + np.log(rate) - np.log1p(rate)) * (su if bf else 1.0)
+        lp, dpsi, r, rate, kl, dk, cc, sg, dsg = terms(th, grad=True)
+        dK = -R * (dpsi + np.log(rate) - np.log1p(rate)) * (su if bf else 1.0)
         drate = -R * (r / rate - (X + r) / (1 + rate)) * (1.0 if bf else 1.0 / su)
         grad = [np.sum(dK) * kl, np.sum(dK * sg) * dk, np.sum(drate) * cc]
         if free_mid:  # logits of the positions of the central modes (the transition levels move with them)
             grad = np.r_[grad, np.sum(dK, axis=0) @ dsg * dk]
         return -np.sum(R * lp), np.array(grad)
+
+    if not bf:  # rows summed per distinct count (shapes shared by the cells)
+        Xf, sf = X[:, 0], su[:, 0]
+        to_vals = csr_matrix((np.ones(len(xi)), (xi, np.arange(len(xi)))), shape=(len(vals), len(xi)))
+
+    def m_step_objective(R):
+        """neg_ll at fixed posteriors R. Shapes shared by the cells: from sufficient statistics (posteriors per distinct
+        count and level, R.T @ terms of the rate per row), without any (rows x levels) special function."""
+        if bf:
+            return lambda th: neg_ll(th, R)
+        RV, Rrow = to_vals @ R, R.sum(axis=1)
+        RX, cst = Rrow * Xf, float(Rrow @ lgx[:, 0])
+
+        def f(th):
+            kl, dk, cc = np.exp(th[:3])
+            sg, dsg = sig_of(th)
+            r, rate = np.maximum(kl + dk * sg, 1e-12), cc / sf
+            l1r = np.log1p(rate)
+            Rg = R.T @ (np.log(rate) - l1r)
+            val = np.sum(RV * (gammaln(vals + r) - gammaln(r))) - cst + r @ Rg - RX @ l1r
+            dK = -(np.sum(RV * (psi(vals + r) - psi(r)), axis=0) + Rg)  # per level
+            drate = -(r @ (R.T @ (1.0 / (rate * (1.0 + rate) * sf))) - np.sum(RX / ((1.0 + rate) * sf)))
+            grad = [np.sum(dK) * kl, dK @ sg * dk, drate * cc]
+            if free_mid:
+                grad = np.r_[grad, dK @ dsg * dk]
+            return -val, np.array(grad)
+        return f
 
     c_hi = 1.0 / seuil if c_max is None else min(1.0 / seuil, c_max)
     th = np.log([max(k_low, 1e-8), max(k_high - k_low, 1e-8), np.clip(c, seuil, c_hi)])
@@ -1029,32 +685,113 @@ def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, 
     mean_con = None if log_max is None else {
         'type': 'ineq', 'fun': lambda t: log_max + t[2] - np.logaddexp(t[0], t[1]),
         'jac': lambda t: np.r_[-np.exp(t[:2] - np.logaddexp(t[0], t[1])), 1.0, np.zeros(len(t) - 3)]}
-    W = transit_weights(np.full((len(times), onehot.shape[1]), 1.0 / onehot.shape[1]), groups)
-    prev = -np.inf
-    for _ in range(n_em):
-        lj = terms(th)[0] + np.log(np.maximum(W[ti], 1e-300))
+    basis0 = grid_basis(sig_of(th)[0], n_transit, span)[0]
+    moving = free_mid and span == 'extremes' and n_transit  # the logit spacings move with the central modes
+    basis_of = (lambda t: grid_basis(sig_of(t)[0], n_transit, span)[0]) if moving else (lambda t: basis0)
+    prior = np.full(len(basis0), GRID_ALPHA)  # Dirichlet prior of the masses (grid_weights_update)
+    prior[[0, -1]] += GRID_ALPHA_EXT
+    lo, hi = np.array(bounds).T
+
+    def e_step(t, Mw):
+        """Posteriors (rows x levels, x multiplicities), basis, objective of the EM (log-likelihood + log prior of the
+        masses) and log-likelihood at (t, Mw)."""
+        b = basis_of(t)
+        lj = terms(t)[0] + np.log(np.maximum(basis_weights(Mw, b, groups, span)[ti], 1e-300))
         le = logsumexp(lj, axis=1, keepdims=True)
-        R = np.exp(lj - le) * mult[:, None]
         ll = float(np.sum(le[:, 0] * mult))
-        Rt = np.stack([R[ti == j].sum(axis=0) for j in range(len(times))])
-        W = transit_weights(grid_weights_update(Rt @ onehot), groups)
-        th0 = th
-        th = minimize(neg_ll, th0, args=(R,), jac=True, method='L-BFGS-B', bounds=bounds).x
-        if log_max is not None and np.logaddexp(th[0], th[1]) - th[2] > log_max:
-            with warnings.catch_warnings():  # SLSQP clips its steps to the bounds, with a warning
-                warnings.simplefilter('ignore', RuntimeWarning)
-                th = on_bound(minimize(neg_ll, th0, args=(R,), jac=True, method='SLSQP', bounds=bounds,
-                                       constraints=[mean_con]).x)
-        if free_mid:  # central modes kept in increasing order
-            th[3:] = np.sort(th[3:])
-        # Floor of the low level, as in the CEM: k_low >= min(c / 2, k_high / 100), k_high kept
-        kl, dk, cc = np.exp(th[:3])
+        return np.exp(lj - le) * mult[:, None], b, ll + float(np.sum(prior * np.log(np.maximum(Mw, 1e-300)))), ll
+
+    def project(t):
+        """Central modes in increasing order; floor of the low level, as in the initialization: k_low >= min(c / 2,
+        k_high / 100), k_high kept."""
+        if free_mid:
+            t[3:] = np.sort(t[3:])
+        kl, dk, cc = np.exp(t[:3])
         floor = min(cc / 2, (kl + dk) / 100)
         if kl < floor:
-            th[:3] = np.log([floor, max(kl + dk - floor, 1e-8), cc])
-        if ll - prev < tol * abs(ll):
-            break
-        prev = ll
+            t[:3] = np.log([floor, max(kl + dk - floor, 1e-8), cc])
+        return t
+
+    # Floor of the low level as constraints of the M-step (linear in the logarithms): k_low >= k_high / 100, i.e.
+    # dk <= 99 k_low, or k_low >= c / 2, the one giving the floor at the free solution (projected after a free M-step,
+    # the floor makes the EM decrease and converge below the constrained maximum)
+    unit = lambda i, j: (lambda t: np.r_[np.eye(3)[i] - np.eye(3)[j], np.zeros(len(t) - 3)])
+    floor_high = {'type': 'ineq', 'fun': lambda t: np.log(99) + t[0] - t[1], 'jac': unit(0, 1)}
+    floor_c = {'type': 'ineq', 'fun': lambda t: np.log(2) + t[0] - t[2], 'jac': unit(0, 2)}
+
+    def m_step(t, E):
+        """Masses (MAP) and parameters (L-BFGS; SLSQP with the bound of the high mode and the floor of the low level if
+        the free solution breaks them) from the posteriors of the E-step E."""
+        R, b = E[0], E[1]
+        Mw = grid_weights_update(basis_counts(np.stack([R[ti == j].sum(axis=0) for j in range(len(times))]), b))
+        obj = m_step_objective(R)
+        t1 = minimize(obj, t, jac=True, method='L-BFGS-B', bounds=bounds).x
+        cons = []
+        if log_max is not None and np.logaddexp(t1[0], t1[1]) - t1[2] > log_max:
+            cons.append(mean_con)
+        kl, dk, cc = np.exp(t1[:3])
+        if kl < min(cc / 2, (kl + dk) / 100) * (1 - 1e-9):
+            cons.append(floor_high if (kl + dk) / 100 <= cc / 2 else floor_c)
+        if cons:
+            with warnings.catch_warnings():  # SLSQP clips its steps to the bounds, with a warning
+                warnings.simplefilter('ignore', RuntimeWarning)
+                t1 = minimize(obj, t, jac=True, method='SLSQP', bounds=bounds, constraints=cons).x
+            if mean_con in cons:
+                t1 = on_bound(t1)
+        return project(t1), Mw
+
+    th, Mw = th, np.full((len(times), len(basis0)), 1.0 / len(basis0))  # masses of the modes and transitions per time
+    E = e_step(th, Mw)
+    n_m = 0  # EM steps (M-steps), at most n_em
+    if not accel:  # plain EM, until the objective moves by less than tol (relative)
+        while n_m < n_em:
+            th, Mw = m_step(th, E)
+            n_m += 1
+            E, Q0 = e_step(th, Mw), E[2]
+            if abs(E[2] - Q0) < tol * abs(Q0):
+                break
+    else:
+        # SQUAREM (Varadhan and Roland 2008, SqS3): two EM steps, extrapolation of length alpha along them (alpha = 1:
+        # the second EM step), then one EM step; kept only if the objective does not decrease (else the second EM step,
+        # and a shorter maximal length), so that the fixed points are those of the EM. Parameters (th, log masses).
+        flat = lambda t, M: np.r_[t, np.log(np.maximum(M, 1e-300)).ravel()]
+        step_max = 1.0
+        while n_m < n_em:
+            Q0 = E[2]
+            th1, M1 = m_step(th, E)
+            E1 = e_step(th1, M1)
+            th2, M2 = m_step(th1, E1)
+            n_m += 2
+            f0, f1, f2 = flat(th, Mw), flat(th1, M1), flat(th2, M2)
+            r, v = f1 - f0, f2 - 2 * f1 + f0
+            alpha = float(np.clip(np.linalg.norm(r) / max(np.linalg.norm(v), 1e-300), 1.0, step_max))
+            new = None
+            if alpha > 1.01:
+                fe = f0 + 2 * alpha * r + alpha ** 2 * v
+                te = fe[:len(th)].copy()
+                if log_max is not None and np.logaddexp(te[0], te[1]) - te[2] > log_max:
+                    te = on_bound(te)
+                te = project(np.clip(te, lo, hi))
+                le = fe[len(th):].reshape(Mw.shape)
+                Me = np.exp(le - le.max(axis=1, keepdims=True))
+                Ee = e_step(te, Me / Me.sum(axis=1, keepdims=True))
+                if np.isfinite(Ee[2]) and Ee[2] >= Q0:  # stabilized by one EM step
+                    thn, Mn = m_step(te, Ee)
+                    n_m += 1
+                    En = e_step(thn, Mn)
+                    if np.isfinite(En[2]) and En[2] >= Q0:
+                        new = (thn, Mn, En)
+                if new is None and alpha >= step_max:
+                    step_max = max(1.0, step_max / 4)
+                alpha = alpha if new is not None else 1.0
+            if new is None:
+                new = (th2, M2, e_step(th2, M2))
+            if alpha >= step_max:
+                step_max *= 4
+            th, Mw, E = new
+            if abs(E[2] - Q0) < tol * abs(Q0):
+                break
+    W = basis_weights(Mw, basis_of(th), groups, span)
     kl, dk, cc = np.exp(th[:3])
     if not (np.all(np.isfinite([kl, dk, cc])) and dk > 0):
         return None
@@ -1063,337 +800,3 @@ def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, 
     lj = nb_logpmf_vectorized(x, levels, cc, s) + np.stack([np.log(weights[t]) for t in np.asarray(vect_t)])
     resp = np.exp(lj - logsumexp(lj, axis=1, keepdims=True))
     return levels, float(cc), weights, resp, n_transit
-
-
-# ---------------------------
-# Fonction pour calculer l'AIC
-# ---------------------------
-
-def compute_aic_for_params(x, ks, c, pi, s=None, vect_t=None) -> tuple[Any, floating[Any]]:
-    """Compute the AIC for a given set of parameters (vect_t given: masses per time, the mean posteriors of each time
-    under pi)."""
-    logpmf = nb_logpmf_vectorized(x, ks, c, s)
-    num_params: int = len(ks) + 1 + (len(ks) - 1)
-
-    if vect_t is not None:
-        lj = logpmf + np.log(np.asarray(pi, dtype=float) + EPS)[None, :]
-        resp = np.exp(lj - logsumexp(lj, axis=1, keepdims=True))
-        log_joint = logpmf + _log_masses_rows(_masses_per_time(resp, vect_t), vect_t, len(x), len(ks))
-        log_evidence = logsumexp(log_joint, axis=1)
-        return np.log(x.size) * num_params - 2 * np.sum(log_evidence), np.sum(log_evidence)
-    log_joint = logpmf + np.log(pi + EPS)[None, :]
-    log_evidence = logsumexp(log_joint, axis=1)
-    loglik = np.sum(log_evidence)
-    
-    aic = np.log(x.size) * num_params - 2 * loglik
-    return aic, loglik
-
-
-# ---------------------------
-# Main class (refactored)
-# ---------------------------
-
-class NegativeBinomialMixtureEM:
-    def __init__(self, min_components=1, max_components=3, hard_em=1, mean_forcing_em=1.0,
-                 tol=1e-5, max_iter_em=200, verbose=False, preserve_mean_values=0,
-                 compare_init_aic=True, damping=1.0,
-                 depth_model=None, dispersion_max=None) -> None:
-        """
-        NB mixture with optimal analytical M-step.
-
-        New parameters:
-        ---------------
-        compare_init_aic : bool
-            If True, compare the AIC of the initialization with the AIC after EM
-        damping : float (0, 1]
-            Damping factor for Newton-Raphson (0.5-0.8 = stable, 1.0 = fast)
-        depth_model : 'burst_frequency', 'mean' or None (current setting): how depth factors enter the NB
-            (depth_model.py), set in the process that runs fit (parallel workers included).
-        dispersion_max : float or None
-            Cap of the rate c, applied while fitting (initialisation, CEM and soft EM M-steps); None: 1 / seuil.
-        """
-        assert min_components >= 1 and max_components >= min_components
-        self.min_components: int = min_components
-        self.max_components: int = max_components
-        self.preserve_mean_values: int = preserve_mean_values
-        self.hard_em: int = hard_em
-        self.mean_forcing_em: float = mean_forcing_em
-        self.tol: float = tol
-        self.max_iter_em: int = max_iter_em
-        self.verbose: bool = verbose
-        self.compare_init_aic: bool = compare_init_aic
-        self.damping: float = damping
-        self.depth_model = depth_model
-        self.dispersion_max = dispersion_max
-        self.best_model = None
-
-
-    def _init_for_K(self, x, K, vect_t=None, vect_celltypes=None, quant_init=None, seuil=0.01, s=None):
-        # Moments at the reference depth (depth factors s)
-        xr = x if s is None else x / s
-        mean = np.mean(xr)
-        var = np.var(xr)
-        
-        if mean <= 0:
-            k_glob = 1.0
-            c_glob = 1.0
-        else:
-            if var <= mean + 1e-8:
-                k_glob = max(50.0, mean)
-            else:
-                k_glob = max(1e-3, (mean**2) / (var - mean))
-            c_glob = max(1e-6, k_glob / (mean + 1e-16))
-
-        self._init_groups = 'time'
-        init = group_init(x, [vect_t, vect_celltypes], seuil, s, c_max=self.dispersion_max) if vect_t is not None else None
-        if init is not None:
-            # Extreme modes of the most diverse labelling (times or cell types), common rate; central mode from its groups
-            kmin, kmax, c_init, _, i, modes = init
-            ks_init = np.linspace(kmin, kmax, K)
-            if K == 3:
-                ks_init[1] = kmin + (kmax - kmin) * intermediate_position(modes, kmin, kmax)
-            self._init_groups = ('time', 'celltype')[i]
-        elif vect_t is not None:
-            a_per_time, b_est = infer_kinetics_temporal(x, vect_t, seuil=seuil, max_iter=1e5, s=s, c_max=self.dispersion_max)
-            ks_init = np.linspace(np.min(a_per_time), np.max(a_per_time), K)
-            c_init = b_est
-        else:
-            if vect_celltypes is None or (vect_celltypes is not None and len(np.unique(vect_celltypes)) <= 1):
-                if quant_init is None:
-                    quant_init = np.linspace(0, 1, K+1)
-                elif len(quant_init) != K+1:
-                    print("Quant init has not the right size")
-                    quant_init = np.linspace(0, 1, K+1)
-                centers = np.quantile(x, quant_init)
-                ks_init = np.array([np.mean(x[(centers[k] <= x) & 
-                                          (x <= centers[k+1])]) * c_glob 
-                                          for k in range(0, K)]) 
-                c_init = c_glob
-            else:
-                if quant_init is None:
-                    a_per_type, b_est = infer_kinetics_temporal(x, vect_celltypes, seuil=seuil, max_iter=1e5, c_max=self.dispersion_max)
-                    ks_init = np.linspace(np.min(a_per_type), np.max(a_per_type), K)
-                    c_init = b_est
-                else:
-                    if len(quant_init) != K+1:
-                        print("Quant init has not the right size")
-                        quant_init = np.linspace(0, 1, K+1)
-                    centers = np.quantile(x, quant_init)
-                    a_per_quant = np.array([np.mean(x[(centers[k] <= x) & 
-                                            (x <= centers[k+1])]) 
-                                            for k in range(0, K)]) 
-                    a_per_type, b_type = infer_kinetics_temporal(x, vect_celltypes, seuil=seuil, max_iter=1e5, c_max=self.dispersion_max)
-                    ks_init = np.linspace(min(np.min(a_per_quant), np.min(a_per_type/b_type)), max(np.max(a_per_quant), np.max(a_per_type/b_type)), K)
-                    c_init = b_type
-                    ks_init *= c_glob
-
-        
-        if self.dispersion_max is not None and c_init > self.dispersion_max:  # rate at its cap, same means
-            ks_init = np.asarray(ks_init, dtype=float) * self.dispersion_max / c_init
-            c_init = self.dispersion_max
-        n = 1/2
-        m, M = np.min(ks_init), np.max(ks_init)
-        while (len(np.unique((ks_init/c_init).astype(int))) < K) and (n > 1/x.size):
-            mn = min(m, np.quantile(seuil + xr*c_init, n))
-            Mn = max(M, np.quantile(seuil + xr*c_init, 1-n))
-            ks_init = np.linspace(mn, Mn, K)
-            n /= 2
-        # A zero rate makes nbinom.logpmf/cdf return NaN.
-        ks_init = np.maximum(ks_init, seuil * c_init)
-        if self.verbose: print(f"  Init: ks_init={ks_init}")
-
-        pi_init = np.ones(K) / K
-        return ks_init.astype(float), float(c_init), pi_init.astype(float)
-
-
-
-
-    def _count_params(self, K):
-        return K + 1 + (K - 1)
-    
-
-    def _fit_constant_gene(self, x_all, vect_t_all, seuil):
-        """Single-mode model for a gene constant across all cells; its single mode
-        makes the network inference zero its ref_network row and column."""
-        N: int = x_all.size
-        value = float(x_all[0]) if N else 0.0
-        c = 1.0
-        ks: np.ndarray[Any, np.dtype[Any]] = np.array([max(value * c, seuil)], dtype=float)
-        resp: np.ndarray[Any, np.dtype[Any]] = np.ones((N, 1))
-        basins: np.ndarray[Any, np.dtype[Any]] = np.zeros(N, dtype=int)
-
-        # Same pi structure as _assign_basins(final=True).
-        if vect_t_all is not None:
-            pi: Any = {t: np.ones(1) for t in np.unique(vect_t_all)}
-        else:
-            pi = np.ones(1)
-
-        aic, loglik = compute_aic_for_params(x_all, ks, c, np.ones(1))
-
-        best_model = {
-            'ks':              ks,
-            'c':               c,
-            'pi':              pi,
-            'basins':          basins,
-            'resp':            resp,
-            'loglik':          float(loglik),
-            'n_components':    1,
-            'aic':             float(aic),
-            'initial_K_tried': 1,
-        }
-        self.best_model = best_model
-        return best_model
-
-
-    def fit(self, x, vect_t=None, vect_celltypes=None, quant_init=None, seuil=0.001,
-            batch_size_mixture=None, strata=None, s=None):
-        """
-        Fit the NB mixture model to data ``x``.
-
-        Parameters
-        ----------
-        x      : (N,)  counts (integers)
-        vect_t : (N,)  optional time label per cell
-        batch_size_mixture : int or None
-               If set, parameter learning is done on a random sub-sample of at
-               most ``batch_size_mixture`` cells per timepoint; responsibilities
-               (resp) and basin assignments are then recomputed on ALL cells
-               with the learned parameters.
-        strata : (N,) cell types or None
-               If given, the sub-sample is cell-type proportional within each timepoint.
-        s      : (N,) per-cell depth factors or None: counts modelled as NB(k s_i, c) or NB(k, c / s_i)
-               (depth_model), the parameters ks, c being those of a cell at the reference depth (s = 1).
-        """
-        set_depth_model(self.depth_model)
-        # ── Keep full-data references for the final resp computation ────────
-        x_all: np.ndarray[Any, np.dtype[Any]] = np.asarray(x).astype(int)
-        N_all: int = x_all.size
-        vect_t_all = vect_t
-
-        # ── Constant gene: nothing to fit, return a neutral 1-mode model ────
-        if N_all == 0 or x_all.min() == x_all.max():
-            return self._fit_constant_gene(x_all, vect_t_all, seuil)
-
-        # ── Optional mini-batch sub-sampling for parameter learning ─────────
-        if batch_size_mixture is not None:
-            if vect_t_all is not None:
-                idx_list = []
-                for time in np.unique(vect_t_all):
-                    idx_t = np.where(vect_t_all == time)[0]
-                    idx_list.append(stratified_choice(
-                        idx_t, batch_size_mixture, None if strata is None else strata[idx_t]))
-                cells_to_use = np.concatenate(idx_list)
-            else:
-                cells_to_use = stratified_choice(np.arange(N_all), batch_size_mixture, strata)
-        else:
-            cells_to_use = np.arange(N_all)
-
-        x: np.ndarray[Any, np.dtype[Any]] = x_all[cells_to_use]
-        vect_t   = vect_t_all[cells_to_use]   if vect_t_all is not None else None
-        vect_celltypes = np.asarray(vect_celltypes)[cells_to_use] if vect_celltypes is not None else None
-        s_all = None if s is None else np.asarray(s, dtype=float)
-        s = None if s_all is None else s_all[cells_to_use]
-        x_init = x
-
-        best_aic: float = np.inf
-        best_model = None
-
-        # Candidate numbers of modes
-        K_list = list(range(self.min_components, self.max_components + 1))
-        for K_try in K_list:
-            if self.verbose:
-                logger.info("=== Trying K_init = %s ===", K_try)
-            ks_init, c_init, pi_init = self._init_for_K(
-                x_init, K_try, vect_t=vect_t, vect_celltypes=vect_celltypes, quant_init=quant_init, seuil=seuil, s=s
-            )
-
-            if self.hard_em:
-                ks_init, c_init, pi_init, basins = hard_em(
-                    x, K_try, ks_init, c_init, seuil, tol=self.tol, vect_t=vect_t,
-                    preserve_mean_values=self.preserve_mean_values,
-                    mean_forcing=self.mean_forcing_em, s=s, c_max=self.dispersion_max
-                )
-
-            # ── AIC de l'initialisation ───────────────────────────────────
-            if self.compare_init_aic:
-                # Same footing as the EM below: masses per time (mean posteriors under the initial modes)
-                aic_init, loglik_init = compute_aic_for_params(
-                    x, ks_init, c_init, pi_init, s, vect_t=vect_t
-                )
-                if self.verbose:
-                    logger.info("Init AIC: %.3f, loglik: %.3f", aic_init, loglik_init)
-            else:
-                aic_init: float = np.inf
-                loglik_init: float = -np.inf
-
-            ks_final, c_final, pi_final, loglik_final = \
-                ks_init.copy(), c_init, pi_init.copy(), loglik_init
-            stable = False
-            iter_count = 0
-
-            while not stable and iter_count < 10:
-                iter_count += 1
-
-                ks_fit, c_fit, pi_fit, resp_fit, loglik_fit = \
-                    em_vectorized_nb(
-                        x, ks_final, c_final, pi_final, max_iter=self.max_iter_em,
-                        tol=self.tol, seuil=seuil, damping=self.damping,
-                        verbose=self.verbose, s=s, vect_t=vect_t, c_max=self.dispersion_max
-                    )
-
-                if self.verbose:
-                    logger.info("EM iter %d: K=%d, loglik=%.3f", iter_count, ks_fit.size, loglik_fit)
-
-                ks_final, c_final, pi_final, resp_final, loglik_final = (
-                    ks_fit, c_fit, pi_fit, resp_fit, loglik_fit
-                )
-                stable = True
-
-            K_final   = ks_final.size
-            num_params = self._count_params(K_final)
-            aic_final  = np.log(x.size) * num_params - 2 * loglik_final
-
-            # ── Comparer init vs EM ───────────────────────────────────────
-            if self.compare_init_aic and self.max_iter_em:
-                keep_init: np.bool_ | bool = loglik_init >= loglik_final
-                if keep_init:
-                    if self.verbose:
-                        logger.info(">> Keeping init (loglik %.3f >= %.3f)", loglik_init, loglik_final)
-                    ks_final, c_final, pi_final = ks_init, c_init, pi_init
-                    aic_final: Any | float    = aic_init
-                    loglik_final = loglik_init
-                    K_final      = ks_init.size
-                    # Recalculer resp
-                    logpmf = nb_logpmf_vectorized(x, ks_final, c_final, s)
-                    log_joint    = logpmf + np.log(pi_final + EPS)[None, :]
-                    log_evidence = logsumexp(log_joint, axis=1, keepdims=True)
-                    resp_final   = np.exp(log_joint - log_evidence)
-
-            if self.verbose:
-                logger.info("Final: K=%d, loglik=%.3f, AIC=%.3f", K_final, loglik_final, aic_final)
-
-            if aic_final < best_aic:
-                # Recompute resp and basins on ALL cells (not just the mini-batch)
-                resp_final, _ = predict_resp(
-                    x_all, ks_final, c_final, pi=pi_final, forcing=self.mean_forcing_em, s=s_all
-                )
-                basins, pi_final = _assign_basins(
-                    resp_final, x_all, ks_final, c_final, vect_t_all,
-                    self.preserve_mean_values, len(ks_final),
-                    self.mean_forcing_em, final=True, s=s_all
-                )
-                best_aic = aic_final
-                best_model = {
-                    'ks':              ks_final,
-                    'c':               c_final,
-                    'pi':              pi_final,
-                    'basins':          basins,
-                    'resp':            resp_final,
-                    'loglik':          loglik_final,
-                    'n_components':    K_final,
-                    'aic':             aic_final,
-                    'initial_K_tried': K_try,
-                }
-
-        self.best_model = best_model
-        return best_model

@@ -22,7 +22,6 @@ cardamomot pipeline \
     -i experimental_datasets/Schiebinger \
     --stimulus 1.0 \
     --prior 1.0 \
-    --mean-forcing 0.5 \
     --force-basins 0.0 \
     --temporal-basins 0
 ```

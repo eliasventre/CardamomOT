@@ -21,7 +21,7 @@ CardamomOT/cli.py:main()
 ## Options and parameters (CardamomOT/run_options.py)
 
 - Every step takes `-i <project>` and, among the hard-to-calibrate parameters (in this order
-  `--stimulus`, `--prior`, `--mean-forcing`, `--force-basins`, `--temporal-basins`), only those it uses
+  `--stimulus`, `--prior`, `--force-basins`, `--temporal-basins`), only those it uses
   (`STEP_OPTIONS`); `parse_step_options` rejects the others, and names the workbook parameter replacing a
   removed option (`REMOVED_OPTIONS`).
 - Everything else (split, train_rate, select_genes, build_prior_network, estimate_proliferation_rates,
@@ -102,7 +102,7 @@ Flow:
 ### Traditional Pipeline (Legacy)
 ```bash
 # Direct parameter specification, no interaction
-cardamomot pipeline -i /path/to/project --stimulus 1 --prior 1 --mean-forcing 0.5
+cardamomot pipeline -i /path/to/project --stimulus 1 --prior 1
 ```
 
 Flow:

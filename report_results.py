@@ -7,7 +7,7 @@ KO/OV predictions) and write it in the project directory.
 Usage:
     python report_results.py -i <project_path> [--stimulus <float>] [--prior <float>] [-o <out.pdf>]
 (split, report_normalize, report_log1p, report_n_umap, cell_depth_for_representation,
-embedding_method_visualization: model_parameters sheet)
+capture_depth_for_representation, embedding_method_visualization, multiome: model_parameters sheet)
 
 If --stimulus/--prior are given neither on the command line nor in the workbook, they are read from
 the most recent cardamomOT/adata_sim_stim*_prior*.h5ad (fallback: model defaults).
@@ -20,6 +20,8 @@ Required input files:
 Optional:
     - perturbation_simulation sheet + cardamomOT/adata_sim_KO_*_stim*_prior*.h5ad: from check_KOV_to_sim.py
     - cardamomOT/adata_prot_{traj,simul}_stim*_prior*.h5ad
+    - multiome: Data/atac.h5ad, cardamomOT/capture_diagnostic.{json,csv} (estimate_atac_capture.py),
+      cardamomOT/adata_atac_{traj,beta,theta,sim}_stim*_prior*.h5ad (check_sim_to_data.py)
 
 Output:
     - <project_path>/CardamomOT_report_stim<s>_prior<q>.pdf
@@ -98,9 +100,9 @@ def main(argv):
                               select_genes=bool(model.select_genes),
                               use_recomputed_proliferation=bool(model.use_recomputed_proliferation),
                               scale_proteins=float(model.scale_proteins), n_growth_nodes=int(model.n_growth_nodes),
-                              mrna_shrinkage=(model.adaptive_shrinkage if model.inference_mrnas_direct
-                                              and not model.mrna_bridge else None),
                               depth_growth_share=float(model.depth_growth_share),
+                              multiome=bool(model.multiome),
+                              capture_representation=bool(model.capture_depth_for_representation),
                               simulation_model='sde2' if (model.simulation_mrnas_direct and model.simulation_stochastic)
                               else ('sde1' if model.simulation_stochastic else 'ode'))
     except FileNotFoundError as e:

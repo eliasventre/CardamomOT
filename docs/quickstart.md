@@ -32,7 +32,7 @@ every default applies; the pipeline never writes it):
 
 | Sheet | Content |
 |---|---|
-| `model_parameters` | model and pipeline parameters, grouped by use, with their description (empty = default of `CardamomOT/model/base.py`; the command-line options `--stimulus`, `--prior`, `--mean-forcing`, `--force-basins`, `--temporal-basins` override it) |
+| `model_parameters` | model and pipeline parameters, grouped by use, with their description (empty = default of `CardamomOT/model/base.py`; the command-line options `--stimulus`, `--prior`, `--force-basins`, `--temporal-basins` override it) |
 | `gene_lists` | genes of interest for the gene selection, signatures, named gene lists (RATE targets) |
 | `stimulus_inference_schedule`, `perturbation_inference` | stimulus schedule of the measured data (default rows, and rows with a `sample_id` for a sample's own schedule); perturbations of the measured data: KO / OV of samples, samples held out for validation (`remove_from_inference`, `reference_sample`), and (row `all`) possible targets `STIMk`, effects on proliferation `RATEk` and on the transitions `TRANSk` (both also per sample) of each inference stimulus |
 | `stimulus_test_schedule` | stimulus schedule of the held-out cells and samples (`infer_test`; default: the inference schedule) |
@@ -107,12 +107,11 @@ cardamomot pipeline \
     -i my_project \
     --stimulus 1.0 \          # stimulus-edge penalisation in [0,1]            (model.stimulus)
     --prior 1.0 \             # weight of edges absent from the prior in [0,1] (model.prior_network_pen)
-    --mean-forcing 0.5 \      # mean forcing of the CEM, only with hard_em     (model.mean_forcing_em)
     --force-basins 1.0 \      # basin weights kept in the network fit, [0,1]   (model.force_basins)
     --temporal-basins 1        # basin weights per timepoint (0 or 1)           (model.temporal_basins)
 
 # Same with run.sh (positional, same order; empty or -1 = workbook value / default)
-./run.sh my_project 1.0 1.0 0.5 1.0 1
+./run.sh my_project 1.0 1.0 1.0 1
 ```
 
 **Everything else is a parameter** of `NetworkModel` (`CardamomOT/model/base.py`), fixed per project in the
@@ -142,7 +141,7 @@ cardamomot step split_dataset           -i my_project            # obs['split'] 
 cardamomot step select_genes            -i my_project --prior 1.0  # on the train cells only
 cardamomot step build_reference_network -i my_project            # if build_prior_network and the selection did not use the literature
 cardamomot step get_degradation_rates   -i my_project            # d0/d1 of the species (overwrite_degradation_rates)
-cardamomot step infer_mixture           -i my_project --mean-forcing 0.5
+cardamomot step infer_mixture           -i my_project
 cardamomot step check_mixture_to_data   -i my_project
 
 # --stimulus and --prior must be identical in the network steps, the checks and the report (file tags)

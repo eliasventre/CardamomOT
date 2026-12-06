@@ -86,19 +86,21 @@ class LiteratureGraph:
         idx = np.array([self.index.get(str(g).upper(), -1) for g in genes])
         return idx >= 0, (idx >= 0) & self.is_target[np.maximum(idx, 0)]
 
-    def observed_hops(self, genes, depth=3, observed=(), chunk=512):
+    def observed_hops(self, genes, depth=3, observed=(), chunk=512, targets=None, last='tf'):
         """
         K[i, j] = minimal number of observed intermediates (in `observed`, gene names) on a path
-        genes[i] -> ... -> genes[j] of at most depth edges whose last edge is transcriptional;
-        -1 without such a path.
+        genes[i] -> ... -> targets[j] (targets None: genes) of at most depth edges whose last edge is transcriptional
+        (last 'tf') or of any kind (last 'any'); -1 without such a path (and on the diagonal when targets is None).
         """
         n, L = len(self.nodes), max(depth - 1, 0)
         idx = np.array([self.index.get(str(g).upper(), -1) for g in genes])
-        ok = np.flatnonzero(idx >= 0)
+        tidx = idx if targets is None else np.array([self.index.get(str(g).upper(), -1) for g in targets], dtype=int)
+        ok, tok = np.flatnonzero(idx >= 0), np.flatnonzero(tidx >= 0)
         obs = np.zeros(n, bool)
         obs[[self.index[str(g).upper()] for g in observed if str(g).upper() in self.index]] = True
         A_allT, A_tfT = self.A_all.T.tocsr(), self.A_tf.T.tocsr()
-        K = np.full((len(genes), len(genes)), -1, int)
+        A_last = A_tfT if last == 'tf' else A_allT
+        K = np.full((len(genes), len(tidx)), -1, int)
         for c0 in range(0, len(ok), chunk):
             rows = ok[c0:c0 + chunk]
             # reach[c]: nodes reached within the steps done with exactly c observed intermediates
@@ -120,12 +122,13 @@ class LiteratureGraph:
                     front[c] = new[c] & ~seen
                     reach[c] |= front[c]
                     seen |= front[c]
-            Kc = np.full((len(rows), len(ok)), -1, int)
+            Kc = np.full((len(rows), len(tok)), -1, int)
             for c in range(L, -1, -1):
-                hit = ((A_tfT @ reach[c].T.astype(np.float32)).T > 0)[:, idx[ok]]
+                hit = ((A_last @ reach[c].T.astype(np.float32)).T > 0)[:, tidx[tok]]
                 Kc[hit] = c
-            K[rows[:, None], ok[None, :]] = Kc
-        np.fill_diagonal(K, -1)
+            K[rows[:, None], tok[None, :]] = Kc
+        if targets is None:
+            np.fill_diagonal(K, -1)
         return K
 
     def feasibility(self, genes, depth=3, blocked=()):

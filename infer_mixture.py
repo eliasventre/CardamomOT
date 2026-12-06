@@ -7,8 +7,8 @@ This script infers the burst kinetics parameters (mixture model) from temporal
 scRNA-seq data.
 
 Usage:
-    python infer_mixture.py -i <project_path> [--mean-forcing <float>] [--force-basins <float>] [--temporal-basins <0|1>]
-(split, max_iter_softEM, integrate_samples, ref_sample_integration: model_parameters sheet; force_basins and
+    python infer_mixture.py -i <project_path> [--force-basins <float>] [--temporal-basins <0|1>]
+(split, integrate_samples, ref_sample_integration: model_parameters sheet; force_basins and
 temporal_basins: the initial basins, EMD under the mode masses, as the basin updates of the network inference)
 
 Several samples (obs['dataset_id'] with >= 2 samples): the mixture is fitted per sample and kept per
@@ -75,7 +75,7 @@ def main(argv):
     Main function to run the mixture model inference pipeline.
 
     Args:
-        argv: Command-line arguments (-i <project>, --mean-forcing, --force-basins, --temporal-basins).
+        argv: Command-line arguments (-i <project>, --force-basins, --temporal-basins).
     """
     opts = parse_step_options(argv, 'infer_mixture', __doc__)
     p = opts.p
@@ -137,8 +137,12 @@ def main(argv):
     model = NetworkModel_beta(adata.shape[1], n_stimuli=n_stimuli)
     configure(model, opts)
     if verb:
-        print(f"[infer_mixture] hard_em={model.hard_em}, mean_forcing_em={model.mean_forcing_em} (hard_em only), "
-              f"max_iter_softEM={model.max_iter_softEM}, integrate_samples={model.integrate_samples}")
+        print(f"[infer_mixture] max_grid_levels={model.max_grid_levels}, "
+              f"mixture_transit_nodes={model.mixture_transit_nodes}, integrate_samples={model.integrate_samples}")
+
+    if model.multiome:  # joint RNA + ATAC mixture (CardamomOT/multiome), fragments in Data/atac.h5ad
+        from CardamomOT.multiome import attach_atac
+        attach_atac(model, adata, p, verb=verb)
 
     if verb:
         print(f"[infer_mixture] Starting mixture model inference ({adata.shape[1]} genes)...")
@@ -198,6 +202,15 @@ def main(argv):
 
     with open(os.path.join(out_dir, 'pi_init.pkl'), 'wb') as f:
         pickle.dump(model.pi_init, f)
+
+    # Multiome: chromatin outputs of the joint mixture (removed without multiome)
+    chrom_path = os.path.join(out_dir, 'chromatin_mixture.npz')
+    if model.chrom_mixture is not None:
+        from CardamomOT.multiome import save_chromatin_mixture
+        times = adata.obs['time'].values if 'time' in adata.obs else np.zeros(adata.n_obs)
+        save_chromatin_mixture(model, out_dir, list(adata.var_names), times, verb=verb)
+    elif os.path.exists(chrom_path):
+        os.remove(chrom_path)
 
     # Per-sample mixtures of the integration (removed if no integration)
     for name in ('mixture_parameters_samples.npy', 'integration_report.csv'):

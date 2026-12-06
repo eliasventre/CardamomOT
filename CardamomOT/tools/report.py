@@ -30,7 +30,8 @@ from .velocity import knn_velocity_embedding as _knn_velocity_embedding
 from ..config import find_data_file, resolve_cell_type_obs
 from ..inputs import input_dir
 from ..inference.trajectory import kon_ref_vector
-from ..model.base import load_network_array, drop_network_axis, load_state_growth, trajectory_pairs
+from ..inference.mixture import transit_groups
+from ..model.base import load_network_array, drop_network_axis, load_state_growth, trajectory_pairs, PROT_REF_FILE
 from ..inference.proliferations import ProliferationMLP, growth_path_states, quadrature, interval_stimulus
 
 A4_LANDSCAPE = (11.69, 8.27)
@@ -182,10 +183,13 @@ def _stacked_bars(ax, prop_df, color_map, title):
         ax.spines[sp].set_visible(False)
 
 
-def _proportions_over_time(ax, tab_ref, tab_alt, color_map, title, ref_label, alt_label):
+def _proportions_over_time(ax, tab_ref, tab_alt, color_map, title, ref_label, alt_label, tab_mid=None, mid_label=None):
+    """Proportions over time: tab_ref dashed, tab_alt solid, optional tab_mid dotted (mid_label)."""
     for cat in color_map:
         if cat in tab_ref.columns:
             ax.plot(tab_ref.index, tab_ref[cat], color=color_map[cat], ls='--', lw=1.0, alpha=0.8)
+        if tab_mid is not None and cat in tab_mid.columns:
+            ax.plot(tab_mid.index, tab_mid[cat], color=color_map[cat], ls=':', lw=1.3, alpha=0.9)
         if cat in tab_alt.columns:
             ax.plot(tab_alt.index, tab_alt[cat], color=color_map[cat], ls='-', lw=1.6, marker='o', ms=2.5)
     ax.set_xlabel('time', fontsize=8)
@@ -193,9 +197,12 @@ def _proportions_over_time(ax, tab_ref, tab_alt, color_map, title, ref_label, al
     ax.set_ylim(0, 100)
     ax.tick_params(labelsize=7)
     ax.set_title(title, fontsize=9, loc='left')
-    ax.legend(handles=[Line2D([0], [0], color='k', ls='--', lw=1, label=ref_label),
-                       Line2D([0], [0], color='k', ls='-', lw=1.6, label=alt_label)],
-              fontsize=6.5, frameon=False, loc='lower right', ncol=2, bbox_to_anchor=(1.0, 0.98))
+    handles = [Line2D([0], [0], color='k', ls='--', lw=1, label=ref_label)]
+    if tab_mid is not None:
+        handles.append(Line2D([0], [0], color='k', ls=':', lw=1.3, label=mid_label))
+    handles.append(Line2D([0], [0], color='k', ls='-', lw=1.6, label=alt_label))
+    ax.legend(handles=handles, fontsize=6.5, frameon=False, loc='lower right', ncol=len(handles),
+              bbox_to_anchor=(1.0, 0.98))
     for sp in ('top', 'right'):
         ax.spines[sp].set_visible(False)
 
@@ -415,6 +422,10 @@ class _ReportData:
                      'Simulation': _read(os.path.join(cdir, f'adata_prot_simul_{tag}.h5ad'))}
 
         self.beta_states = self.stages['NB mixture']  # one row per trajectory state (dynamics)
+        # Levels of the mixtures and transition levels per interval (mode_groups); samples in sorted order
+        self.sample_names = names
+        self.mix_a, self.mix_transit = (np.load(os.path.join(cdir, f)) if os.path.exists(os.path.join(cdir, f)) else None
+                                        for f in ('mixture_parameters.npy', 'mixture_transit_nodes.npy'))
         self.sim_prolif = bool(self.stages['Simulation'].uns.get('proliferation', False))
 
         # Perturbations listed in KO_OV_Stim_simulate.txt: (label, description, adata or None)
@@ -436,6 +447,10 @@ class _ReportData:
             attach_samples(A, samples_traj, names)
         for A in self.prot.values():
             attach_samples(A, samples_traj, names)
+        # WT-Pk: WT simulated cells with only the perturbed genes of Pk taken from its simulation (effect of these
+        # genes themselves, e.g. on the classifier; Pk vs WT-Pk = what goes through the network and the growth)
+        pert_genes = {label: [g for g in dict.fromkeys(genes) if g in set(self.genes)] for label, _, genes in perturbations}
+        self.wt_pert = {label: self._wt_perturbed(A, pert_genes[label]) for label, _, A in self.perturbations}
 
         # Network conditions: samples of each condition (network_conditions.json, samples in sorted order)
         self.conditions = {}
@@ -458,7 +473,8 @@ class _ReportData:
             self.color_map = _cell_type_colors(self.categories)
             clf_kw = dict(assign=removed_samples(p)[1], method=classifier_method, balance=self.classifier_balance)
             clf = train_classifier(self.stages['Data'], label_key=LABEL_KEY, **clf_kw)
-            for A in [a for k, a in self.stages.items() if k != 'Data'] + [a for _, _, a in self.perturbations if a is not None]:
+            for A in ([a for k, a in self.stages.items() if k != 'Data'] + [a for _, _, a in self.perturbations if a is not None]
+                      + [B for B in self.wt_pert.values() if B is not None]):
                 predict_cell_types(A, clf, label_key=LABEL_KEY)
             self.clf = clf
             # Data (predicted): out-of-fold labels of the observed cells, the reference of the classified stages (the
@@ -573,12 +589,54 @@ class _ReportData:
                 continue
             self.pert_sub[label] = self._subsample(A)
             self.pert_umap[label] = self.reducer.transform(_preprocess(A.X[self.pert_sub[label]], self.norm, self.log))
+        # WT-Pk on the cells of the WT subsample (the same points as the WT simulation)
+        self.wtp_umap = {label: self.reducer.transform(_preprocess(B.X[self.sub['Simulation']], self.norm, self.log))
+                         for label, B in self.wt_pert.items() if B is not None}
+
+    def _wt_perturbed(self, A, genes):
+        """WT simulated cells (Simulation stage, as shown) with the columns of genes taken from the perturbed
+        simulation A, row by row within each time (the same cells with common random numbers); None without A or
+        genes."""
+        sim = self.stages['Simulation']
+        if A is None or not genes:
+            return None
+        B = sim.copy()
+        B.X = _dense(B.X).astype(float).copy()
+        X_a = _dense(A.X).astype(float)
+        cols = [self.genes.index(g) for g in genes]
+        t_w, t_a = self.times(sim), self.times(A)
+        for t in np.unique(t_w):
+            r_w, r_a = np.flatnonzero(t_w == t), np.flatnonzero(t_a == t)
+            if len(r_a):
+                B.X[np.ix_(r_w, cols)] = X_a[np.ix_(r_a[np.arange(len(r_w)) % len(r_a)], cols)]
+        return B
+
+    def mode_groups(self, kon, smp, gene):
+        """Group of the level kon (units of k1, layer 'kon') of each state of gene (sample labels smp): its mode, or the
+        transition between two modes it lies in (transit_groups, all its levels together); the distinct levels without
+        the mixture files."""
+        k = np.round(np.asarray(kon, dtype=float), 6)
+        if self.mix_a is None or self.mix_transit is None or gene not in self.genes:
+            return np.unique(k, return_inverse=True)[1]
+        g = self.mix_a.shape[-1] - len(self.genes) + self.genes.index(gene)
+        out = np.zeros(len(k), dtype=int)
+        for lab in np.unique(smp):
+            m = smp == lab
+            s = self.sample_names.index(lab) if lab in self.sample_names else 0
+            a = self.mix_a[min(s, self.mix_a.shape[0] - 1)] if self.mix_a.ndim == 3 else self.mix_a
+            tr = self.mix_transit[min(s, len(self.mix_transit) - 1)] if self.mix_transit.ndim == 2 else self.mix_transit
+            lv = a[:-1, g] / max(float(a[:-1, g].max()), 1e-12)  # in units of k1, as the layer 'kon'
+            L = 1 + int(np.argmax(lv))  # levels up to the highest (padding repeats it)
+            idx = np.argmin(np.abs(k[m, None] - lv[None, :L]), axis=1)
+            out[m] = transit_groups(L, int(tr[g]))[idx]
+        return out
 
     def _shuffled_umap(self, stages, sub, red):
         """Subsample of the Reference with each gene shuffled within (sample, time, mode) (_mode_shuffle: the best a
         model with these modes and genes independent given them can reach), projected onto red; None if unavailable."""
         ref = stages['Reference']
-        X = _mode_shuffle(ref, stages['NB mixture'], _dense(ref.X).astype(float), np.random.default_rng(0))
+        X = _mode_shuffle(ref, stages['NB mixture'], _dense(ref.X).astype(float), np.random.default_rng(0),
+                          self.mode_groups)
         return None if X is None else red.transform(_preprocess(X[sub['Reference']], self.norm, self.log))
 
     def view_of(self, samples=None):
@@ -640,6 +698,7 @@ class _ReportData:
         Rc.stages = {k: restrict(A) for k, A in self.stages.items()}
         Rc.prot = {k: restrict(A) for k, A in self.prot.items()}
         Rc.perturbations = [(l, d, restrict(A)) for l, d, A in self.perturbations]
+        Rc.wt_pert = {l: restrict(B) for l, B in self.wt_pert.items()}
         Rc.test = None
         if self.test:
             test = {k: restrict(A) for k, A in self.test.items()}
@@ -1281,9 +1340,10 @@ def _model_umap_page(pdf, R, samples=None, label=''):
     pdf.savefig(fig); plt.close(fig)
 
 
-def _mode_shuffle(ref_stage, beta_stage, X, rng):
+def _mode_shuffle(ref_stage, beta_stage, X, rng, mode_groups):
     """X (reference states) with each gene shuffled among the states of the same sample, time and mode (kon of the
-    aligned NB-mixture states, layer 'kon' of check_sim_to_data); None if unavailable or not aligned."""
+    aligned NB-mixture states, layer 'kon' of check_sim_to_data, grouped by mode_groups(kon, samples, gene): a
+    transition counts as one group); None if unavailable or not aligned."""
     if 'kon' not in beta_stage.layers or beta_stage.n_obs != ref_stage.n_obs or X.shape[0] != ref_stage.n_obs:
         return None
     kon = _dense(beta_stage.layers['kon']).astype(float)
@@ -1292,8 +1352,9 @@ def _mode_shuffle(ref_stage, beta_stage, X, rng):
     base = np.unique(np.char.add(np.char.add(smp.astype(str), '|'),
                                  pd.to_numeric(ref_stage.obs['time']).values.astype(str)), return_inverse=True)[1]
     out = np.empty_like(X)
+    genes = list(ref_stage.var_names)
     for g in range(X.shape[1]):
-        lev = np.unique(np.round(kon[:, g], 6), return_inverse=True)[1]
+        lev = mode_groups(kon[:, g], smp.astype(str), genes[g])
         key = base * (lev.max() + 1) + lev
         pos = np.argsort(key, kind='stable')
         out[pos, g] = X[np.lexsort((rng.random(len(key)), key)), g]
@@ -1337,7 +1398,7 @@ def _model_checks_page(pdf, R, samples=None, label=''):
     c_ref = _pair_corr(ref)
     # Ceiling of a model with these modes and genes independent given them: reference shuffled per gene within
     # (sample, time, mode of the state)
-    shuffled = _mode_shuffle(stages['Reference'], stages['NB mixture'], ref, R.rng)
+    shuffled = _mode_shuffle(stages['Reference'], stages['NB mixture'], ref, R.rng, R.mode_groups)
     ceiling = None
     if shuffled is not None:
         c_sh = _pair_corr(shuffled)
@@ -2047,6 +2108,10 @@ def _perturbation_pages(pdf, R):
     if pops and 'log_population' in sim.uns:
         pops = {'WT': np.asarray(sim.uns['log_population'], dtype=float), **pops}
 
+    # WT-Pk: WT cells with only the perturbed genes of Pk (R.wt_pert), after Pk in the panels
+    wtp = {l: B for l, B in getattr(R, 'wt_pert', {}).items() if B is not None}
+    staged = [(name, B) for l, _, A in done for name, B in [(pid[l], A)] + ([(f'WT-{pid[l]}', wtp[l])] if l in wtp else [])]
+
     # Overview page across all perturbations
     if R.has_ct:
         fig = plt.figure(figsize=A4_LANDSCAPE)
@@ -2054,21 +2119,23 @@ def _perturbation_pages(pdf, R):
                     f'Cell types predicted by per-sample classifiers ({R.classifier_method}, class weights 1 / count^'
                     f'{R.classifier_balance:g}) trained on the observed data.'
                     + (' Population sizes from the branching simulation (net rates + RATE effects).'
-                       if pops else ''))
+                       if pops else '')
+                    + (' WT-Pk: WT simulated cells with only the perturbed genes taken from Pk (their own effect, e.g. '
+                       'on the classifier); Pk vs WT-Pk: what goes through the network and the growth.' if wtp else ''))
         gs = gridspec.GridSpec(1, 3 if pops else 2, figure=fig, left=0.06, right=0.97, top=0.86, bottom=0.36,
                                wspace=0.55, width_ratios=[1.1, 1.1, 1] if pops else None)
         prop = pd.DataFrame(_with_predicted({'Data': _proportions(R.stages['Data'], R.categories),
                                              'Reference': _proportions(R.stages['Reference'], R.categories),
                                              'WT': _proportions(sim, R.categories),
-                                             **{pid[l]: _proportions(A, R.categories) for l, _, A in done}},
+                                             **{name: _proportions(B, R.categories) for name, B in staged}},
                                             R.stages['Data'], R.categories)).T
         ax = fig.add_subplot(gs[0, 0]); _stacked_bars(ax, prop, R.color_map, 'Cell-type proportions (all times)')
         _panel_label(ax, 'A', -0.12)
 
         # Shift vs WT at the last simulated time point
         wt_last = _proportions(sim[t_sim == t_last], R.categories)
-        delta = pd.DataFrame({pid[l]: _proportions(A[R.times(A) == t_last], R.categories) - wt_last
-                              for l, _, A in done}).T
+        delta = pd.DataFrame({name: _proportions(B[R.times(B) == t_last], R.categories) - wt_last
+                              for name, B in staged}).T
         ax = fig.add_subplot(gs[0, 1])
         vmax = max(float(np.abs(delta.values).max()), 1.0)
         im = ax.imshow(delta.values, cmap='RdBu_r', vmin=-vmax, vmax=vmax, aspect='auto')
@@ -2117,18 +2184,25 @@ def _perturbation_pages(pdf, R):
         if pid[label] in pops and 'WT' in pops:
             pop_txt = (f' Population at t = {t_last:g}: ×{np.exp(pops[pid[label]][-1] - pops["WT"][-1]):.2f} '
                        f'vs WT.')
+        B_wtp = wtp.get(label)
+        name_wtp = f'WT-{pid[label]}'
         _page_title(fig, f'3. Perturbation {pid[label]} — {desc}',
                     f'{label}. UMAP: perturbed simulation projected on the WT embedding (grey = observed data).'
-                    + pop_txt)
+                    + pop_txt
+                    + (f' {name_wtp}: WT cells with only the perturbed genes taken from {pid[label]} (their own '
+                       f'effect); {pid[label]} vs {name_wtp}: effect through the network and the growth.'
+                       if B_wtp is not None else ''))
         gs = gridspec.GridSpec(2, 1, figure=fig, left=0.05, right=0.97, top=0.9, bottom=0.08,
                                hspace=0.3, height_ratios=[1.15, 1])
         smp_data = _sample_labels(R.stages['Data'], R.sub['Data'])
-        g_top = gs[0].subgridspec(2, 4 if smp_data is not None else 3, hspace=0.12, wspace=0.05)
-        if smp_data is not None:  # samples of the observed data
-            _umap_sample(fig.add_subplot(g_top[0, 3]), R.umap['Data'], smp_data, 'Data — samples')
         cols = [('Data (observed)', R.umap['Data'], R.stages['Data'], R.sub['Data'], None),
-                ('Simulation WT', R.umap['Simulation'], sim, R.sub['Simulation'], bg),
-                (f'{pid[label]} (perturbed)', R.pert_umap[label], A, R.pert_sub[label], bg)]
+                ('Simulation WT', R.umap['Simulation'], sim, R.sub['Simulation'], bg)]
+        if B_wtp is not None:
+            cols.append((f'{name_wtp} (genes only)', R.wtp_umap[label], B_wtp, R.sub['Simulation'], bg))
+        cols.append((f'{pid[label]} (perturbed)', R.pert_umap[label], A, R.pert_sub[label], bg))
+        g_top = gs[0].subgridspec(2, len(cols) + (smp_data is not None), hspace=0.12, wspace=0.05)
+        if smp_data is not None:  # samples of the observed data
+            _umap_sample(fig.add_subplot(g_top[0, len(cols)]), R.umap['Data'], smp_data, 'Data — samples')
         sca = None
         for j, (name, emb, B, idx, back) in enumerate(cols):
             sca = _umap_time(fig.add_subplot(g_top[0, j]), emb, R.times(B, idx), vmin, vmax, name, bg=back)
@@ -2145,12 +2219,16 @@ def _perturbation_pages(pdf, R):
             prop = pd.DataFrame(_with_predicted({'Data': _proportions(R.stages['Data'], R.categories),
                                                  'Reference': _proportions(R.stages['Reference'], R.categories),
                                                  'Sim. WT': _proportions(sim, R.categories),
+                                                 **({name_wtp: _proportions(B_wtp, R.categories)}
+                                                    if B_wtp is not None else {}),
                                                  'Perturbed': _proportions(A, R.categories)},
                                                 R.stages['Data'], R.categories)).T
             _stacked_bars(fig.add_subplot(g_bot[0, 0]), prop, R.color_map, 'Cell-type proportions')
             _proportions_over_time(fig.add_subplot(g_bot[0, 1]), _proportions_by_time(sim, R.categories),
                                    _proportions_by_time(A, R.categories), R.color_map,
-                                   'Cell types over time', 'WT', 'Perturbed')
+                                   'Cell types over time', 'WT', 'Perturbed',
+                                   tab_mid=None if B_wtp is None else _proportions_by_time(B_wtp, R.categories),
+                                   mid_label=name_wtp)
 
         # Mean-expression log2 fold change vs WT at the last time point
         X_p = _dense(A.X).astype(float)
@@ -2188,9 +2266,9 @@ class _Dynamics:
         self.ns = rna.shape[1] - len(R.genes)
         self.prot_full = prot
         self.P = prot[:, self.ns:]
-        # Inputs of the proliferation MLP: proteins in the units of the network of the simulations (rescaled ones)
-        fac = load('prot_factor_simul.npy')
-        self.prot_mlp = prot if fac is None or len(fac) != prot.shape[1] else prot / fac[None, :]
+        # Inputs of the proliferation MLP: proteins of the simulations (unitary reference proteins of the refine SDE)
+        ref = load(PROT_REF_FILE)
+        self.prot_mlp = ref if ref is not None and ref.shape == prot.shape else prot
         self.P_mlp = self.prot_mlp[:, self.ns:]
         self.n_nodes = int(getattr(R, 'n_growth_nodes', 5))
         samples = load('data_samples.npy')
@@ -2244,6 +2322,10 @@ class _Dynamics:
         # Proliferation MLP: one, or one per network condition (ConditionProliferation, rows routed by sample)
         from ..inference.proliferations import load_proliferation, ConditionProliferation
         self.mlp = load_proliferation(cdir)
+        # Columns of P_mlp read by self.mlp (None: all): a single MLP on the genes of the proliferation rates
+        self.mlp_cols = None
+        if isinstance(self.mlp, ConditionProliferation) and len(self.mlp.nets) == 1:
+            self.mlp, self.mlp_cols = self.mlp.nets[0], np.asarray(self.mlp.cols[0])
         self.per_condition_mlp = isinstance(self.mlp, ConditionProliferation)
         # Stimuli of the interval starting at each state (as in training and simulation)
         self.stim_state = (interval_stimulus(prot, self.times, self.ns, valid=self.valid) if self.ns > 0
@@ -2274,9 +2356,11 @@ class _Dynamics:
             self.eff_b = nat * (u * st['state_stim_birth']).sum(axis=1)
             self.eff_d = nat * (u * st['state_stim_death']).sum(axis=1)
         self.R_mlp = None if self.mlp is None else \
-            self.mlp.predict(self.P_mlp, self.stim_state, samples=self.samples) + self.eff_b - self.eff_d
+            self.mlp.predict(self.mlp_in(self.P_mlp), self.stim_state, samples=self.samples) + self.eff_b - self.eff_d
         diag_path = os.path.join(cdir, 'prolif_network_diagnostics.json')
         self.mlp_diag = json.load(open(diag_path)) if (self.mlp is not None and os.path.exists(diag_path)) else None
+        if self.mlp_cols is not None and isinstance(self.mlp_diag, dict) and set(self.mlp_diag) == {'0'}:
+            self.mlp_diag = self.mlp_diag['0']  # single MLP saved as one condition
         # Learned rate per state: MLP if trained, else the OT pass estimate
         self.R_learned = self.R_mlp if self.R_mlp is not None else self.R_opt
         self.learned_label = 'MLP R(P)' if self.R_mlp is not None else self.growth_label
@@ -2294,9 +2378,9 @@ class _Dynamics:
         self.birth_mlp = self.death_mlp = None
         b_head = None
         if self.mlp is not None:  # two heads: regressed prior rates; one head: max(R, 0), max(-R, 0)
-            b_head = self.mlp.predict_birth(self.P_mlp, self.stim_state, samples=self.samples)
+            b_head = self.mlp.predict_birth(self.mlp_in(self.P_mlp), self.stim_state, samples=self.samples)
             self.birth_mlp = b_head + self.eff_b
-            self.death_mlp = self.mlp.predict_death(self.P_mlp, self.stim_state, samples=self.samples) + self.eff_d
+            self.death_mlp = self.mlp.predict_death(self.mlp_in(self.P_mlp), self.stim_state, samples=self.samples) + self.eff_d
         # The simulations dilute at the MLP birth whenever an MLP is present (with or without branching), bounded by the
         # births of the trajectory states (natural ones for an MLP of the natural rates) before the stimulus effects,
         # else at the birth of the trajectory states consistent with the growth
@@ -2314,6 +2398,10 @@ class _Dynamics:
                                 else 'prior birth over the interval of the real cell')
         self.d_t = load('degradations_temporal.npy')
         self.gene_cols = None  # all genes (for_condition: those of the condition)
+
+    def mlp_in(self, P):
+        """Inputs of self.mlp from proteins P (..., genes of P_mlp): the columns it reads (mlp_cols)."""
+        return P if self.mlp_cols is None else np.asarray(P)[..., self.mlp_cols]
 
     def for_condition(self, Rc):
         """Dynamics of the trajectories of the samples of the condition view Rc (its slots, its genes, its MLP), real
@@ -2346,9 +2434,12 @@ class _Dynamics:
         D.real_idx = None if self.real_idx is None else np.where(self.real_idx[rows] >= 0,
                                                                  pos[np.maximum(self.real_idx[rows], 0)], -1)
         D.prior_cells = None if self.prior_cells is None else self.prior_cells[Rc.cell_mask]
-        if self.per_condition_mlp:  # the condition's own MLP, on its genes (as D.P), and its diagnostics
+        if self.mlp_cols is not None:  # single MLP: its columns among the genes of the condition
+            D.mlp_cols = np.searchsorted(cols, self.mlp_cols)
+        if self.per_condition_mlp:  # the condition's own MLP, on its genes (among those of D.P), and its diagnostics
             c = int(self.mlp.sample_cond[s_idx[0]])
             D.mlp, D.per_condition_mlp = self.mlp.nets[c], False
+            D.mlp_cols = np.searchsorted(cols, self.mlp.cols[c])
             name = str(self.mlp.names[c]) if self.mlp.names else str(c)
             D.mlp_diag = self.mlp_diag.get(name) if isinstance(self.mlp_diag, dict) else None
         return D
@@ -2602,8 +2693,9 @@ def _proliferation_pages(pdf, R, D):
         curves.append((D.growth_label, '#E67E22', '-', np.nanmean(np.exp(ro * dt[:, None]), axis=1)))
     if D.mlp is not None:
         states, _ = growth_path_states(D.prot_mlp, D.times, ns=D.ns, n_nodes=D.n_nodes)
-        if D.gene_cols is not None:  # genes of the condition (inputs of its MLP)
+        if D.gene_cols is not None:  # genes of the condition
             states = states[..., D.gene_cols]
+        states = D.mlp_in(states)  # inputs of the MLP
         _, w = quadrature(D.n_nodes)
         S = interval_stimulus(D.prot_full, D.times, D.ns, valid=D.valid).reshape(T, N, D.ns)[:-1, None]  # of each interval
         integ = ((D.mlp.predict(states, S) * w[None, :, None]).sum(axis=1)
@@ -2650,9 +2742,12 @@ def _proliferation_pages(pdf, R, D):
     if D.mlp is not None:
         import torch
         k = int(D.mlp.n_stim)
-        X = torch.tensor(np.hstack([D.stim_state[:, :k], D.P_mlp]), dtype=torch.float32, requires_grad=True)
+        P_in = D.mlp_in(D.P_mlp)
+        X = torch.tensor(np.hstack([D.stim_state[:, :k], P_in]), dtype=torch.float32, requires_grad=True)
         D.mlp(X).sum().backward()
-        imp = X.grad.numpy()[:, k:].mean(axis=0) * D.P_mlp.std(axis=0)
+        imp = np.zeros(D.P_mlp.shape[1])  # genes not read by the MLP: 0
+        imp[np.arange(D.P_mlp.shape[1]) if D.mlp_cols is None else D.mlp_cols] = \
+            X.grad.numpy()[:, k:].mean(axis=0) * P_in.std(axis=0)
         order = np.argsort(np.abs(imp))[::-1][:15][::-1]
         ax.barh(range(len(order)), imp[order], color=[ACT_COLOR if v > 0 else INH_COLOR for v in imp[order]])
         ax.set_yticks(range(len(order))); ax.set_yticklabels([R.genes[i] for i in order], fontsize=6.5)
@@ -2775,8 +2870,8 @@ def _transition_constraint_page(pdf, R):
     _page_title(fig, '4. Transitions between cell types',
                 'OT plans constrained on the split of each source type among the target types (forward split of the '
                 'model of the types: transition_rates + TRANSk and the net rates of the interval; '
-                'transition_constraint_weight). Lines: model; dots: final plans; dashed: transitions consistent with '
-                'the plans.')
+                'transition_constraint_weight; a source type with an empty (unknown) rate is left free). Lines: model; '
+                'dots: final plans; dashed: transitions consistent with the plans.')
     gs = gridspec.GridSpec(len(names), 2, figure=fig, left=0.07, right=0.97, top=0.84, bottom=0.08, wspace=0.3,
                            hspace=0.5, width_ratios=[2, 1])
     colors = ['#2A9D8F', '#B0413E', '#7B3FA0', '#E08D21', '#3E8853', '#071BF1']
@@ -2792,7 +2887,9 @@ def _transition_constraint_page(pdf, R):
                     continue
                 col = colors[k % len(colors)]
                 k += 1
-                ax.plot(t_mid, [iv['model_split'][i][j] * 100 for iv in ivs], '-', color=col, lw=1.4, label=f'{a_} -> {b_}')
+                ms = [iv['model_split'][i][j] for iv in ivs]   # None: unknown rate, split of the source left free
+                ax.plot(t_mid, [np.nan if v is None else v * 100 for v in ms], '-', color=col, lw=1.4,
+                        label=f'{a_} -> {b_}' + (' (free)' if all(v is None for v in ms) else ''))
                 ax.plot(t_mid, [iv['realised_split'][i][j] * 100 for iv in ivs], 'o', color=col, ms=5)
                 ax.plot(t_mid, [iv['corrected_split'][i][j] * 100 for iv in ivs], '--', color=col, lw=1)
         ax.set_xlabel('middle of the interval', fontsize=8); ax.set_ylabel('% of the mass of the source type', fontsize=8)
@@ -2801,7 +2898,8 @@ def _transition_constraint_page(pdf, R):
         for sp in ('top', 'right'):
             ax.spines[sp].set_visible(False)
         ax = fig.add_subplot(gs[r_, 1]); ax.axis('off')
-        rows = [[f'{a_} -> {b_}', f"{c['prescribed'][a_][b_]:.5f}", f"{v:.5f}"]
+        fmt = lambda v: 'free (empty)' if v is None else f'{v:.5f}'
+        rows = [[f'{a_} -> {b_}', fmt(c['prescribed'][a_][b_]), fmt(v)]
                 for a_, row in c['corrected'].items() for b_, v in row.items()]
         t = ax.table(cellText=rows, colLabels=['transition', 'prescribed (h^-1)', 'from the plans (h^-1)'],
                      loc='center', colWidths=[0.5, 0.25, 0.25])
@@ -2961,15 +3059,13 @@ def _velocity_pages(pdf, R, D, k_top=8):
     mask[np.arange(len(mask))[:, None], top] = True
     vM_meca = np.where(mask, vM_meca, 0.0)
     # Proteins: mechanistic velocity d1·g·u − (d1 + b)·P (dilution at the birth rate b of the simulations, synthesis
-    # factor g = exp(kappa b)) and along trajectories; u = targets of the fit_network trajectories: kon(P) shrunk
-    # towards the mRNA × s1 (inference_mrnas_direct without bridges, s1 = c / k1), else kon(P); both at scale_proteins
+    # factor g = exp(kappa b)) and along trajectories; u = kon(P) at scale_proteins
     vP_traj = D.trajectory_velocity(D.P)
     dP_traj = D.trajectory_velocity(D.P, rate=False)
     b_sim = None if D.birth_sim is None else np.nan_to_num(D.birth_sim)[:, None]
     dil = 0.0 if b_sim is None else b_sim * D.P
     g = 1.0 if b_sim is None else np.exp(D.kappa_states()[:, None] * b_sim)
-    u = R.scale_proteins * kon if R.mrna_shrinkage is None else \
-        R.mrna_shrinkage(D.rna_ref / np.maximum(scale_m, 1e-12), kon)
+    u = R.scale_proteins * kon
     vP_meca = _per_time_scale(d1 * (g * u - D.P) - dil, vP_traj, D.times)
 
     growth = D.R_learned[idx] if D.R_learned is not None else None
@@ -2992,12 +3088,10 @@ def _velocity_pages(pdf, R, D, k_top=8):
                        else 'protein trajectories (raw levels)') + '; kNN-transition projection of the fields'
                     + f'. Mechanistic vs trajectory velocity agreement (weighted cosine, gene space): {cos:.2f}.')
         gs = gridspec.GridSpec(1, 3, figure=fig, left=0.03, right=0.95, top=0.86, bottom=0.12, wspace=0.12)
-        target = ('kon(P)' if R.mrna_shrinkage is None else 'u') if not np.any(D.kappa_states()) or D.birth_sim is None \
-            else ('g·kon(P)' if R.mrna_shrinkage is None else 'g·u')
+        target = 'kon(P)' if not np.any(D.kappa_states()) or D.birth_sim is None else 'g·kon(P)'
         meca_title = ('Mechanistic (noisy, figure 5): d0·(k·kon(P) − M)' if name == 'mRNA'
                       else (f'Mechanistic: d1·({target} − P) − b·P' if D.birth_sim is not None
-                            else f'Mechanistic: d1·({target} − P)')
-                      + ('' if R.mrna_shrinkage is None else ', u = kon(P) shrunk to M·s1'))
+                            else f'Mechanistic: d1·({target} − P)'))
         vmin, vmax = float(t.min()), float(t.max())
         sca = _stream(fig.add_subplot(gs[0, 0]), E, V_meca, t, meca_title, vmin=vmin, vmax=vmax)
         _stream(fig.add_subplot(gs[0, 1]), E, V_traj, t, 'Trajectories: displacement x(t+1) − x(t)', vmin=vmin, vmax=vmax)
@@ -3083,12 +3177,288 @@ def _presentation_page(pdf, R, D, idx, E, V_traj, t, growth, labels=None, color_
 # Public API
 # ---------------------------------------------------------------------------
 
+
+# ---------------------------------------------------------------------------
+# Multiome pages: ATAC capture, ATAC and joint embeddings, joint model stages
+# ---------------------------------------------------------------------------
+
+def _capture_page(pdf, R, diag, per_group):
+    """Capture of the ATAC data of each cell (estimate_atac_capture.py): reference peaks, saturation, groups."""
+    atac = ad.read_h5ad(os.path.join(R.p, 'Data', 'atac.h5ad'), backed='r')
+    obs = atac.obs
+    q = obs['atac_capture'].to_numpy(float)
+    q_raw = obs['atac_capture_raw'].to_numpy(float) if 'atac_capture_raw' in obs else q
+    fig = plt.figure(figsize=A4_LANDSCAPE)
+    _page_title(fig, '0. ATAC capture per cell',
+                'Capture q of each cell (probability that a fragment of an open copy is sequenced), read on reference '
+                'peaks open in every cell (most detected among those equally open across the groups sample / time / '
+                'cell type), shrunk toward the saturation curve 1 - exp(-kappa f) of its fragments. Accessibility 1 = '
+                'as open as the reference peaks.')
+    gs = gridspec.GridSpec(1, 4, figure=fig, left=0.04, right=0.98, top=0.86, bottom=0.14, wspace=0.35,
+                           width_ratios=[1.1, 1, 1, 1])
+    ax = fig.add_subplot(gs[0, 0]); ax.axis('off')
+    kap = diag.get('kappa', {})
+    lines = [('Peaks', f"{diag.get('n_peaks', '?')}"), ('Reference peaks', f"{diag.get('n_reference', '?')}"),
+             ('Dispersion across groups', f"reference {diag.get('dispersion_reference') or np.nan:.2f}, other "
+                                          f"candidates {diag.get('dispersion_candidates') or np.nan:.2f} (1 = binomial)"),
+             ('Reference capture q_ref', f"{diag.get('reference', np.nan):.3f} (median)"),
+             ('Spread (q95/q05)', f"x{np.quantile(q, .95) / max(np.quantile(q, .05), 1e-12):.2f}"),
+             ('Saturation kappa', ', '.join(f"{s}: {k:.3f}" for s, k in kap.items())),
+             ('Shrinkage nu', f"{diag.get('nu', np.nan):.0f} pseudo-copies"),
+             ('Fragments f', str(diag.get('fragments', '')))]
+    if 'corr_log_depth_factor' in diag:
+        lines.append(('corr(log q, log depth factor)', f"{diag['corr_log_depth_factor']:.2f}"))
+    if 'birth_association' in diag:
+        b = diag['birth_association']
+        lines.append(('log q vs birth rate', f"beta {b['beta_raw']:.1f} ± {b['se']:.1f} h"))
+    lines.append(('Representation', 'fragments / (q / q_ref)' if R.capture_rep else 'raw fragments'))
+    y = 0.95
+    for k, v in lines:
+        ax.text(0.0, y, k, fontsize=8.5, fontweight='bold', transform=ax.transAxes)
+        ax.text(0.0, y - 0.035, '\n'.join(textwrap.wrap(v, 42)), fontsize=8, va='top', transform=ax.transAxes)
+        y -= 0.1 + 0.03 * (len(v) > 42)
+    # Raw and shrunk capture against the fragments of the cell, with the saturation curve
+    from ..multiome.capture import FRAGMENTS_KEY
+    f = (obs[FRAGMENTS_KEY].to_numpy(float) if FRAGMENTS_KEY in obs
+         else np.asarray(atac.to_memory().X.sum(axis=1)).ravel().astype(float))
+    fr = f / np.median(f)
+    ax = fig.add_subplot(gs[0, 1])
+    ax.scatter(fr, q_raw, s=3, color='#999999', alpha=0.5, linewidths=0, rasterized=True, label='reference peaks only')
+    ax.scatter(fr, q, s=3, color=REG_COLOR, alpha=0.6, linewidths=0, rasterized=True, label='shrunk')
+    xs = np.linspace(0, fr.max(), 200)
+    for s, k in kap.items():
+        ax.plot(xs, 1 - np.exp(-k * xs), color=SIM_COLOR, lw=1.2, label=f'1 - exp(-{k:.2f} f)')
+    ax.set_xlabel('fragments / median', fontsize=8); ax.set_ylabel('capture q', fontsize=8)
+    ax.tick_params(labelsize=7); ax.legend(fontsize=6.5, frameon=False, markerscale=3)
+    ax.set_title('Capture and fragments', fontsize=9)
+    # Capture per group
+    ax = fig.add_subplot(gs[0, 2])
+    if per_group is not None and len(per_group):
+        pg = per_group.sort_values('group')
+        yy = np.arange(len(pg))
+        ax.hlines(yy, pg['q_q05'], pg['q_q95'], color='#888888', lw=1.5)
+        ax.plot(pg['q_median'], yy, 'o', color=REG_COLOR, ms=4)
+        ax.set_yticks(yy); ax.set_yticklabels(pg['group'], fontsize=6)
+        ax.set_xlabel('capture q (median, q05-q95)', fontsize=8); ax.tick_params(axis='x', labelsize=7)
+    ax.set_title('Per group (sample | time | cell type)', fontsize=9)
+    # Capture vs RNA depth factor
+    ax = fig.add_subplot(gs[0, 3])
+    rna = R.adata_data.obs
+    common = obs.index.intersection(rna.index)
+    if 'depth_factor' in rna and len(common):
+        ax.scatter(rna.loc[common, 'depth_factor'].to_numpy(float), obs.loc[common, 'atac_capture'].to_numpy(float),
+                   s=3, color=REG_COLOR, alpha=0.5, linewidths=0, rasterized=True)
+        ax.set_xscale('log'); ax.set_yscale('log')
+        ax.set_xlabel('RNA depth factor', fontsize=8); ax.set_ylabel('capture q', fontsize=8)
+        ax.set_title('Capture vs RNA depth', fontsize=9)
+    else:
+        ax.hist(q / diag.get('reference', np.median(q)), bins=40, color=REG_COLOR, alpha=0.8)
+        ax.set_xlabel('capture factor q / q_ref', fontsize=8)
+        ax.set_title('Capture factor (no RNA depth factor)', fontsize=9)
+    ax.tick_params(labelsize=7)
+    pdf.savefig(fig); plt.close(fig)
+
+
+def _embedding_panels(fig, gs, R, coords, obs, extra=(), seed=0):
+    """Panels of an embedding of all the cells: time, sample (several), cell type (if any), then extra
+    (title, values, cmap) continuous colourings."""
+    times = pd.to_numeric(obs['time']).values if 'time' in obs else np.zeros(len(obs))
+    samples = obs['dataset_id'].astype(str).to_numpy(dtype=object) if 'dataset_id' in obs else None
+    ct = obs[LABEL_KEY].astype(str).to_numpy(dtype=object) if LABEL_KEY in obs else None
+    panels = [('time', times, 'viridis')] + ([('sample', samples, None)] if samples is not None and
+                                              len(np.unique(samples)) > 1 else [])
+    panels += ([('cell type', ct, None)] if ct is not None else []) + list(extra)
+    order = np.random.default_rng(seed).permutation(len(coords))
+    size = float(np.clip(30000 / len(coords), 0.3, 6))
+    for j, (kind, val, cmap) in enumerate(panels):
+        ax = fig.add_subplot(gs[0, j])
+        ax.set_aspect('equal', adjustable='datalim')
+        if cmap is not None:
+            sca = ax.scatter(coords[order, 0], coords[order, 1], c=np.asarray(val, dtype=float)[order], cmap=cmap,
+                             s=size, alpha=UMAP_ALPHA, linewidths=0, rasterized=True)
+            _clean_umap_ax(ax, f'colour = {kind}')
+            cb = fig.colorbar(sca, cax=ax.inset_axes([0.15, -0.06, 0.7, 0.025]), orientation='horizontal')
+            cb.set_label(kind, fontsize=8); cb.ax.tick_params(labelsize=7)
+            continue
+        cats = sorted(np.unique(val))
+        cm = R.color_map if kind == 'cell type' and R.color_map else _cell_type_colors(cats)
+        ax.scatter(coords[order, 0], coords[order, 1], c=[cm.get(c, '#CCCCCC') for c in val[order]], s=size,
+                   alpha=UMAP_ALPHA, linewidths=0, rasterized=True)
+        _clean_umap_ax(ax, f'colour = {kind}')
+        ax.legend(handles=[mpatches.Patch(color=cm.get(c, '#CCCCCC'), label=c) for c in cats], loc='upper center',
+                  bbox_to_anchor=(0.5, -0.02), ncol=min(3, len(cats)), frameon=False, fontsize=6.5)
+    return panels
+
+
+def _atac_data_page(pdf, R, seed=0):
+    """Embedding of the ATAC data of every cell (Signac TF-IDF / LSI of every peak, multiome_embedding)."""
+    from .multiome_embedding import atac_embedding, MIN_CELLS_PEAK, N_LSI_UMAP
+    E, obs = atac_embedding(R.p, seed=seed, method=R.emb_method)
+    fig = plt.figure(figsize=A4_LANDSCAPE)
+    _page_title(fig, 'Data — ATAC UMAP of all the cells',
+                f"Data/atac.h5ad, {len(E['emb'])} cells, {int(E['n_peaks'])} peaks detected in at least "
+                f"{MIN_CELLS_PEAK} cells: TF-IDF and LSI of Signac (muon), "
+                + (f"the first component dropped (correlation {float(E['corr_depth']):.2f} with the depth), "
+                   if E['dropped'] else "")
+                + f"{embedding_name(R.emb_method)} on the first {N_LSI_UMAP - 1} components kept. Largest |correlation| "
+                f"of a component with the log capture: {float(E['corr_capture']):.2f}. Stored in "
+                "cardamomOT/embedding_atac.npz.")
+    n = 1 + (('dataset_id' in obs) and obs['dataset_id'].nunique() > 1) + (LABEL_KEY in obs) + 1
+    gs = gridspec.GridSpec(1, n, figure=fig, left=0.03, right=0.95, top=0.86, bottom=0.2, wspace=0.08)
+    _embedding_panels(fig, gs, R, E['emb'], obs, extra=[('log2 capture factor', np.log2(E['factor']), 'coolwarm')],
+                      seed=seed)
+    pdf.savefig(fig); plt.close(fig)
+
+
+def _joint_data_page(pdf, R, seed=0):
+    """Joint RNA + ATAC embedding (WNN) of every cell, RNA weight per cell and the CardamomOT displacement field."""
+    from .multiome_embedding import joint_embedding
+    from .velocity import knn_velocity_embedding
+    E, obs = joint_embedding(R.p, seed=seed, depth=R.depth_emb, method=R.emb_method)
+    V, origin = cardamom_velocity(R.p, R.split, E, R.use_depth)
+    Vemb = knn_velocity_embedding(E['pca'], np.nan_to_num(V), E['emb'])
+    fig = plt.figure(figsize=A4_LANDSCAPE)
+    _page_title(fig, 'Data — joint RNA + ATAC UMAP with the CardamomOT trajectories',
+                f"Weighted nearest neighbours (Hao et al. 2021; muon, the port of Seurat) of the RNA PCA (Data — UMAP of "
+                f"all the cells) and of the ATAC LSI (Data — ATAC UMAP), {embedding_name(R.emb_method)} on the joint "
+                f"graph. RNA weight: share of "
+                f"the RNA in the neighbourhood of each cell (ATAC = 1 - it). Displacement to the mean descendant along "
+                f"the final soft couplings of CardamomOT ({int(_direct(origin).sum())} cells; others: Gaussian kernel "
+                f"on the model mRNAs), in the space of the two blocks. Stored in cardamomOT/embedding_joint.npz.")
+    labels = obs[LABEL_KEY].astype(str).to_numpy(dtype=object) if LABEL_KEY in obs else None
+    times = pd.to_numeric(obs['time']).values if 'time' in obs else np.zeros(len(obs))
+    gs = gridspec.GridSpec(1, 3, figure=fig, left=0.03, right=0.97, top=0.86, bottom=0.14, wspace=0.08)
+    size = float(np.clip(30000 / len(E['emb']), 0.3, 6))
+    order = np.random.default_rng(seed).permutation(len(E['emb']))
+    ax = fig.add_subplot(gs[0, 0])
+    sca = ax.scatter(E['emb'][order, 0], E['emb'][order, 1], c=times[order], cmap='viridis', s=size, alpha=UMAP_ALPHA,
+                     linewidths=0, rasterized=True)
+    _clean_umap_ax(ax, 'colour = time')
+    fig.colorbar(sca, cax=ax.inset_axes([0.15, -0.06, 0.7, 0.025]), orientation='horizontal').ax.tick_params(labelsize=7)
+    ax = fig.add_subplot(gs[0, 1])
+    sca = ax.scatter(E['emb'][order, 0], E['emb'][order, 1], c=E['w_rna'][order], cmap='PuOr', vmin=0, vmax=1, s=size,
+                     alpha=0.8, linewidths=0, rasterized=True)
+    _clean_umap_ax(ax, f"RNA weight (median {np.median(E['w_rna']):.2f})")
+    cb = fig.colorbar(sca, cax=ax.inset_axes([0.15, -0.06, 0.7, 0.025]), orientation='horizontal')
+    cb.set_label('RNA weight (0 = ATAC only)', fontsize=8); cb.ax.tick_params(labelsize=7)
+    ax = fig.add_subplot(gs[0, 2])
+    if labels is not None:
+        cats = sorted(np.unique(labels))
+        cmap = R.color_map if R.color_map and set(cats) <= set(R.color_map) else _cell_type_colors(cats)
+        _stream(ax, E['emb'], Vemb, labels, 'CardamomOT, colour = cell type', categorical=cmap, s=size, density=1.2,
+                linewidth=1.1, alpha=0.6, color='#1A1A1A')
+        _celltype_legend(fig, cmap, y=0.02)
+    else:
+        _stream(ax, E['emb'], Vemb, times, 'CardamomOT, colour = time', s=size, density=1.2, linewidth=1.1, alpha=0.6,
+                color='#1A1A1A')
+    pdf.savefig(fig); plt.close(fig)
+
+
+def _joint_model_embedder(R):
+    """Embedding of the genes and chromatin modules of the model learned on the observed cells (blocks of equal total weight),
+    the fragments of the training stages and its features function; cached on R."""
+    if getattr(R, '_joint_model', None) is not None:
+        return R._joint_model
+    from .multiome_embedding import read_atac_stages, data_atac_stage, fragments_view, smooth_fragments, FACTOR_KEY
+    atac = read_atac_stages(R.p, R.tag)
+    ref = next((A for A in atac.values() if A is not None), None)
+    if ref is None:
+        raise FileNotFoundError('no adata_atac_*_<tag>.h5ad: rerun check_sim_to_data.py (multiome)')
+    peaks, copies = list(ref.var_names), int(ref.uns.get('atac_copies', 2))
+    atac = {'Data': data_atac_stage(R.p, R.adata_data.obs_names, R.adata_data.var_names), **atac}
+    rna0 = _preprocess(R.stages['Data'].X[R.sub['Data']], R.norm, R.log)
+    mu_r, sd_r = rna0.mean(axis=0), np.where(rna0.std(axis=0) > 0, rna0.std(axis=0), 1.0)
+
+    def blocks(A_rna, A_atac, idx):
+        # RNA, and the module readouts smoothed over the nearest cells of the stage in RNA
+        rna = _preprocess(A_rna.X[idx], R.norm, R.log)
+        frag = fragments_view(A_atac.X[idx], A_atac.obs[FACTOR_KEY].to_numpy(float)[idx], R.capture_rep, log=False)
+        return rna, smooth_fragments(frag, (rna - mu_r) / sd_r)
+
+    def features(A_rna, A_atac, idx):
+        rna, frag = blocks(A_rna, A_atac, idx)
+        return np.hstack([rna, np.log1p(frag)])
+
+    G, n_r = len(R.genes), len(peaks)
+    w = np.r_[np.full(G, 1.0 / np.sqrt(G)), np.full(n_r, 1.0 / np.sqrt(n_r))]  # blocks of equal total weight
+    red = Embedder(R.emb_method, seed=42, weights=w).fit(features(R.stages['Data'], atac['Data'], R.sub['Data']))
+    R._joint_model = dict(red=red, atac=atac, peaks=peaks, copies=copies, features=features, blocks=blocks, G=G,
+                          n_r=n_r)
+    return R._joint_model
+
+
+def _joint_stage_page(pdf, R, title, stages, atac, sub, bg=None, extra=''):
+    """Stages (RNA AnnData, fragments AnnData with the same rows, rows sub) on the joint embedding of the model."""
+    from .multiome_embedding import WNN_K
+    M = _joint_model_embedder(R)
+    names = [k for k in stages if atac.get(k) is not None and atac[k].n_obs == stages[k].n_obs]
+    skipped = [k for k in stages if k not in names]
+    emb = {k: M['red'].transform(M['features'](stages[k], atac[k], sub[k])) for k in names}
+    t_all = np.concatenate([R.times(stages[k], sub[k]) for k in names])
+    vmin, vmax = float(t_all.min()), float(t_all.max())
+    fig = plt.figure(figsize=A4_LANDSCAPE)
+    _page_title(fig, title,
+                f"{R.emb_name} learned on the observed cells over the {M['G']} genes (log1p counts"
+                + (" / depth factor" if R.depth_emb else "") + f") and the fragments of the {M['n_r']} chromatin modules of the "
+                "model (readouts of their peaks, " + ("/ capture factor q / q_ref: model drawn at the reference capture" if R.capture_rep
+                             else "raw: model drawn at the capture of the cells it mimics")
+                + f", averaged over the {WNN_K} nearest cells of the same stage in RNA, log1p), each block of the same "
+                "total weight. " + extra
+                + (f" Not shown (no fragments with the same rows): {', '.join(skipped)}." if skipped else ""))
+    gs = gridspec.GridSpec(2, max(len(names), 1), figure=fig, left=0.03, right=0.96, top=0.89, bottom=0.12,
+                           hspace=0.12, wspace=0.05)
+    sca = None
+    for j, k in enumerate(names):
+        idx = sub[k]
+        sca = _umap_time(fig.add_subplot(gs[0, j]), emb[k], R.times(stages[k], idx), vmin, vmax,
+                         'Data (observed)' if k == 'Data' else k, bg=bg)
+        ax = fig.add_subplot(gs[1, j])
+        if R.has_ct:
+            _umap_celltype(ax, emb[k], R.labels(stages[k], idx), R.color_map, '', bg=bg)
+        else:  # mean readout of the modules as shown (smoothed)
+            sig = M['blocks'](stages[k], atac[k], idx)[1].mean(axis=1)
+            if bg is not None:
+                ax.scatter(bg[:, 0], bg[:, 1], c='#E6E6E6', s=3, linewidths=0, rasterized=True)
+            ax.scatter(emb[k][:, 0], emb[k][:, 1], c=sig, cmap='magma_r', s=4, alpha=0.7, linewidths=0,
+                       rasterized=True, vmin=0, vmax=float(M['copies']) / (1.0 if R.capture_rep else 2.0))
+            _clean_umap_ax(ax, 'colour = mean fragments of the modules' if j == 0 else '')
+    if sca is not None:
+        cax = fig.add_axes([0.965, 0.55, 0.008, 0.3])
+        cb = fig.colorbar(sca, cax=cax); cb.set_label('time', fontsize=8); cb.ax.tick_params(labelsize=7)
+    if R.has_ct:
+        _celltype_legend(fig, R.color_map, y=0.03)
+    pdf.savefig(fig); plt.close(fig)
+    return emb
+
+
+def _model_joint_page(pdf, R):
+    """Stages of the model on a joint embedding of its genes and chromatin modules, learned on the observed cells."""
+    M = _joint_model_embedder(R)
+    _joint_stage_page(pdf, R, '1. Generative model — joint RNA + ATAC of the model genes and chromatin modules', R.stages,
+                      M['atac'], R.sub, extra='Reference (real cells behind the states), NB mixture (joint basins), '
+                      'network (chromatin network at the protein states) and simulation projected onto it.')
+
+
+def _test_joint_page(pdf, R):
+    """Held-out test cells and their predictions on the joint embedding of the model (training data in grey)."""
+    from .multiome_embedding import read_atac_stages, data_atac_stage
+    M = _joint_model_embedder(R)
+    at = read_atac_stages(R.p, R.tag, suffix='_test')
+    atac = {'Test data': data_atac_stage(R.p, R.test['Test data'].obs_names, R.adata_data.var_names),
+            'NB mixture': at['NB mixture'], 'Network': at['Network'], 'Simulation': at['Simulation']}
+    _joint_stage_page(pdf, R, '6. Held-out test cells — joint RNA + ATAC predictions', R.test, atac, R.test_sub,
+                      bg=M['red'].embedding_, extra='Test cells (joint basins from their joint posteriors under the '
+                      'training mixture), trajectories with the training networks fixed, chromatin network at their '
+                      'proteins, simulation; grey: observed training cells.')
+
+
 def generate_report(p, split, stim, prior, perturbations=(), out_path=None,
                     normtransform=False, logtransform=True, n_umap=4000, top_regulators=20,
                     top_targets=10, seed=0, depth_embeddings=True, embedding_method_visualization='umap',
                     protein_dilution=True, classifier_method='random_forest', classifier_balance=0.5, select_genes=False,
                     use_recomputed_proliferation=True, simulation_model='ode', mrna_dilution=False, scale_proteins=1.0,
-                    n_growth_nodes=5, mrna_shrinkage=None, depth_growth_share=0.0):
+                    n_growth_nodes=5, depth_growth_share=0.0, multiome=False,
+                    capture_representation=True):
     """Write the final multi-page PDF report of a CardamomOT run.
 
     Parameters
@@ -3125,13 +3495,15 @@ def generate_report(p, split, stim, prior, perturbations=(), out_path=None,
     scale_proteins, n_growth_nodes : float, int
         Protein level of a kon of 1 (stimulus columns of the trajectories) and quadrature nodes of the integral of the
         proliferation MLP along the paths, as in the model (protein targets of the velocity field x scale_proteins).
-    mrna_shrinkage : callable or None
-        adaptive_shrinkage of the model (x = mRNA × s1, mu = kon) when its fit_network trajectories are driven by the
-        shrunk mRNA (inference_mrnas_direct without mrna_bridge): protein targets of the mechanistic field, with
-        s1 = c / k1; None: kon(P).
     depth_growth_share : float
         Share rho of the association beta of the depth factors with the birth rate (data_state_rates.npz) in the
         synthesis factor g = exp(rho beta b) of the proteins, as in the model.
+    multiome : bool
+        Run with the joint RNA + ATAC mixture: ATAC capture, ATAC and joint embeddings of the data, joint embedding of
+        the model stages (fragments of adata_atac_*).
+    capture_representation : bool
+        capture_depth_for_representation: fragments shown / capture factor q / q_ref (model drawn at the reference
+        capture); False: raw fragments, model drawn at the capture of the cells it mimics.
     n_umap : int or None
         Max cells per dataset used in UMAPs (stratified by time); None = all.
     top_regulators, top_targets : int
@@ -3155,8 +3527,9 @@ def generate_report(p, split, stim, prior, perturbations=(), out_path=None,
     R.simulation_model = str(simulation_model)
     R.use_recomputed_proliferation = bool(use_recomputed_proliferation)
     R.scale_proteins, R.n_growth_nodes = float(scale_proteins), int(n_growth_nodes)
-    R.mrna_shrinkage = mrna_shrinkage
     R.depth_growth_share = float(depth_growth_share)
+    R.capture_rep = bool(capture_representation)
+    multiome = bool(multiome) and os.path.exists(os.path.join(p, 'Data', 'atac.h5ad'))
 
     # Network shown: signed importance of each regulation of the simulation network (share of the deviance of its target
     # explained by its regulators on the trajectories of the free-running fit, split in proportion to |theta|)
@@ -3202,6 +3575,10 @@ def generate_report(p, split, stim, prior, perturbations=(), out_path=None,
         if select_genes and R.condition_genes is None:  # one gene space: the cells of every condition on it
             sections.append(('Data — UMAP of all the cells, genes of the gene selection',
                              lambda: _data_umap_page(pdf, R, seed, genes=R.genes), None))
+        if multiome:  # ATAC and joint RNA + ATAC embeddings of every cell
+            sections += [('Data — ATAC UMAP of all the cells', lambda: _atac_data_page(pdf, R, seed), None),
+                         ('Data — joint RNA + ATAC UMAP with the CardamomOT trajectories',
+                          lambda: _joint_data_page(pdf, R, seed), None)]
         sections += per_condition('Teaser — displacement fields', lambda V: _teaser_page(pdf, V, seed))
         sections += per_condition('Teaser — displacement fields over time', lambda V: _teaser_time_pages(pdf, V, seed))
         sections += per_condition('Classical OT — cell-type transitions', lambda V: _classical_ot_pages(pdf, V, seed))
@@ -3216,8 +3593,16 @@ def generate_report(p, split, stim, prior, perturbations=(), out_path=None,
             depth_csv = os.path.join(p, 'cardamomOT', 'depth_diagnostic.csv')
             sections.append(('0. Per-cell sequencing depth', lambda: _depth_page(
                 pdf, R, json.load(open(depth_json)), pd.read_csv(depth_csv) if os.path.exists(depth_csv) else None), None))
+        cap_json = os.path.join(p, 'cardamomOT', 'capture_diagnostic.json')
+        if multiome and os.path.exists(cap_json):
+            import json as json_cap  # json is a local name of this function (depth section)
+            cap_csv = os.path.join(p, 'cardamomOT', 'capture_diagnostic.csv')
+            sections.append(('0. ATAC capture per cell', lambda: _capture_page(
+                pdf, R, json_cap.load(open(cap_json)), pd.read_csv(cap_csv) if os.path.exists(cap_csv) else None), None))
         # Generative model: embeddings learned on the cells of each condition, UMAPs, proportions and reproduction
         sections += per_condition('1. Generative model', lambda V: _model_umap_page(pdf, V))
+        if multiome:
+            sections.append(('1. Generative model — joint RNA + ATAC', lambda: _model_joint_page(pdf, R), None))
         sections += per_condition('1. Generative model — quantitative checks', lambda V: _model_checks_page(pdf, V))
         idt_path = os.path.join(p, 'cardamomOT', 'identity_mixture.csv')
         if os.path.exists(idt_path):
@@ -3245,6 +3630,8 @@ def generate_report(p, split, stim, prior, perturbations=(), out_path=None,
         sections += per_condition('5. Learned dynamics — velocity fields', lambda V: _velocity_pages(pdf, V, dyn_of(V)))
         if R.test:
             sections += per_condition('6. Held-out test cells', lambda V: _test_pages(pdf, V) if V.test else None)
+            if multiome:
+                sections.append(('6. Held-out test cells — joint RNA + ATAC', lambda: _test_joint_page(pdf, R), None))
         if conds:
             for c in conds:
                 for r in view(c).validation:

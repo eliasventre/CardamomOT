@@ -330,6 +330,14 @@ DEFAULT_SENESCENCE_GENES = {
 }
 
 
+def signature_gene_sets(species="human", proliferation_genes=None, death_genes=None):
+    """(proliferation, death) gene sets scored by estimate_growth_rates: the given lists, else the built-in ones of the
+    species ('human' or 'mouse')."""
+    prolif = list(proliferation_genes) if proliferation_genes is not None else DEFAULT_PROLIFERATION_GENES[species]
+    death = list(death_genes) if death_genes is not None else DEFAULT_DEATH_GENES[species]
+    return set(map(str, prolif)), set(map(str, death))
+
+
 def score_gene_sets(adata, proliferation_genes=None, death_genes=None,
                      senescence_genes=None, species="human",
                      **score_genes_kwargs):

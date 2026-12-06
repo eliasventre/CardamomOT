@@ -7,12 +7,13 @@ split = 'full'; obs['split'] of split_dataset.py), per sample (CardamomOT.tools.
 
 Usage:
     python run_classical_OT.py -i <project_path>
-(run_classical_OT, classical_ot_max_cells, seed: model_parameters sheet)
+(run_classical_OT, classical_ot_max_cells, seed, ot_cost_scaling, ot_cost_clip: model_parameters sheet)
 
 Cells: log1p(counts / obs['depth_factor'] with use_depth_factor, else normalize_total), genes expressed in >= 10
 train cells, PCA (50 components) fitted on the train cells. Couplings between consecutive timepoints of each
-sample (growth: rates of the cells over each interval, stimulus of the interval; transition constraint of the
-samples with transition_rates / TRANSk, as in the OT of CardamomOT). With >= 2 network conditions (obs['network_condition']),
+sample (cost: squared distances relative to the nearest source of each target, in units of their scale
+ot_cost_scaling; growth: rates of the cells over each interval, stimulus of the interval; transition constraint
+of the samples with transition_rates / TRANSk, as in the OT of CardamomOT). With >= 2 network conditions (obs['network_condition']),
 each condition is analysed apart, as if run alone (its genes, PCA, couplings, fate genes and drivers; column
 'condition' of fate_genes.csv and fate_drivers.csv). The report draws the velocities on the embedding
 of Data/data.h5ad: barycentric (descendants, else ancestors) in its PCA space, extended to the other cells
@@ -104,7 +105,8 @@ def main(argv):
                                                           bool(model.use_depth_factor), int(model.classical_ot_max_cells),
                                                           seed, project=p,
                                                           transition_weight=float(model.transition_constraint_weight),
-                                                          times_grid=times[fit])
+                                                          times_grid=times[fit], cost_scaling=model.ot_cost_scaling,
+                                                          cost_clip=float(model.ot_cost_clip))
         print(f"[run_classical_OT] {'' if c is None else f'Condition {c}: '}{len(genes_c)} genes, PCA "
               f"{Z_c.shape[1]} components")
         parts.append((c, rows, X_c, genes_c, blocks_c))

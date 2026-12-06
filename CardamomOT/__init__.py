@@ -65,6 +65,14 @@ if int(_pd.__version__.split('.')[0]) >= 3:
 # Initialize logging with default configuration
 logger = get_logger(__name__)
 
+# joblib/loky restarts a worker whose memory grew by 300 MB since its first task (taken for a leak): the JIT of the numba
+# kernels and the switch between the kinds of tasks of the loop exceed it, each restart re-importing the package
+try:
+    from joblib.externals.loky import process_executor as _loky_pe
+    _loky_pe._MAX_MEMORY_LEAK_SIZE = max(int(getattr(_loky_pe, '_MAX_MEMORY_LEAK_SIZE', 0)), int(4e9))
+except Exception:  # private constant of loky: nothing to do if it changes
+    pass
+
 # ============================================================================
 # Core inference functionality
 # ============================================================================

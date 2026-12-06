@@ -111,7 +111,7 @@ if not validate_project_structure(Path(project_path)):
 
 **Step-to-Parameters Mapping**:
 - `select_genes` → `n_genes`, `temporal_quantile`
-- `infer_mixture` → `mean_forcing`
+- `infer_mixture` → `force_basins`, `temporal_basins`
 - `infer_network` → `scale_penalty`, `max_iterations`
 - Other steps → Basic options
 
@@ -186,8 +186,6 @@ project:
 data:
   input_file: "data.h5ad"
   split: "train"
-mixture:
-  mean_forcing: 0.5
 selection:
   n_genes: 1000
   temporal_quantile: 0.8

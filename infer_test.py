@@ -5,15 +5,16 @@ Infer trajectories and simulate on test set using pre-learned model parameters.
 
 Held-out validation with everything learned on the training cells kept fixed:
 1. basins of the test cells from the training mixture parameters (per sample): one EMD per gene with the
-   masses of the test cells (force_basins; mean_forcing_em with hard_em), the network term of the training basin update
+   masses of the test cells (force_basins), the network term of the training basin update
    replaced by a logistic regression of the final training basins (basins_final.npy) on the mixture probabilities;
 2. protein trajectories in a single pass with the core network fixed (inter.npy / basal.npy): OT couplings
    with the final training regularization (n_iter_inference.npy), the alpha of each state copied from the
    nearest training state of the same time and sample (alpha.npy, data_prot.npy, data_kon_beta.npy);
 3. trajectories and kon_theta recomputed with the simulation network (*_simul.npy), then
    simulation from the test cells at the first timepoint;
-4. AnnData objects equivalent to the training ones (compared to Data/data_test.h5ad by
-   check_test_to_train.py and in the final report).
+4. the arrays of the test stages (kon, trajectories, simulation, test cell behind each state; multiome: levels of the
+   joint basins, chromatin of the simulation), from which check_test_to_train.py draws the counts and fragments
+   compared to Data/data_test.h5ad, as check_sim_to_data.py for the training cells.
 Per-sample parameters (mixtures, basals) are routed to the cells of each sample, never averaged.
 Stimuli: stimulus_test_schedule (per-sample rows), else the inference schedule.
 
@@ -44,7 +45,15 @@ Output files:
     - cardamomOT/data_kon_beta_test.npy, data_kon_theta_test.npy: kon parameters
     - cardamomOT/data_prot_simul_test.npy, data_kon_simul_test.npy: simulations
     - cardamomOT/simulation_times_test.npy: simulation timepoints
-    - cardamomOT/adata_*_test_stim*_prior*.h5ad: AnnData comparison objects
+    - cardamomOT/data_traj_real_idx_test.npy: test cell behind each trajectory state; mixture_parameters_test.npy: the
+      mixtures routed to the test samples
+    - cardamomOT/chrom_levels_test.npy, data_chrom_simul_test.npy (multiome): levels of the joint basins of the test
+      cells, chromatin of the test simulation
+
+Multiome (chromatin_mixture.npz): the joint states (u, c) of the test cells come from their joint posteriors under the
+training mixture (masses of the test cells per time, EMD basins), the single pass uses the chromatin network of
+infer_network_structure with the scales of its term at the last iteration (chrom_context.npz), and the kon of the
+network of the genes with regions is gated by the chromatin network at the proteins of the states.
 """
 import sys; sys.path += ['../']
 import os
@@ -56,7 +65,7 @@ from CardamomOT.inference.depth_model import nb_numpy_params
 from CardamomOT import NetworkModel as NetworkModel_beta, find_data_file, load_network_array, load_simul_parameters
 from CardamomOT.inputs import input_dir, removed_samples
 from CardamomOT.inference.integration import nb_cell_parameters
-from CardamomOT.inference.depth import state_depth, simulation_depth
+from CardamomOT.inference.seeding import common_uniforms, common_nb
 from CardamomOT.run_options import parse_step_options, settings, configure
 from CardamomOT.config import n_inference_stimuli
 from CardamomOT.schedules import StimulusSchedule, sample_names, test_pass_rows, held_out_schedule
@@ -302,6 +311,11 @@ def test_pass(p, opts, adata, cardamom_dir, removed=()):
               "default " + ('yes' if _m.get('default') is not None else 'no') + ", own matrix for " +
               (', '.join(k for k in _m if k != 'default') or 'no sample')))
 
+    # ─── MULTIOME: JOINT STATES OF THE TRAINING, FRAGMENTS OF THE TEST CELLS ──
+    # Joint states (u, c) of the test cells from their joint posteriors under the training mixture; chromatin network
+    # of infer_network_structure and the scales of its term in the transport at the last iteration
+    joint = test_joint_inputs(p, model, adata, cardamom_dir)
+
     # ─── TRAJECTORY INFERENCE ON TEST SET ────────────────────────────────
     # Classifies cells into modes (fixed kz/c) then infers OT couplings with
     # the core inferred network (compute_theta=False, basins updated).
@@ -310,7 +324,7 @@ def test_pass(p, opts, adata, cardamom_dir, removed=()):
         model.infer_test(adata, verb=1, stimulus_schedule=stim_sched,
                          basal_ref=basal_ref_test,
                          transition_rates=transition_rates_test, transition_effects=transition_effects,
-                         context=context, train=train)
+                         context=context, train=train, joint=joint)
         print(f"[infer_test] Test trajectory inference completed")
     except Exception as e:
         import traceback; traceback.print_exc()
@@ -327,8 +341,21 @@ def test_pass(p, opts, adata, cardamom_dir, removed=()):
     model.inter_t = inter_t_simul
     model.ratios = ratios
     model.d_t = d_t
+    cr_test = getattr(model, 'chrom_regions', None) if joint is not None else None
     model.load_chromatin(cardamom_dir)  # chromatin regions of the simulations, if any
-    model.load_prot_factor(cardamom_dir)  # proteins in the units of the refined network (simulations, MLP)
+    if getattr(model, 'chrom_regions', None) is not None:
+        # Inferred chromatin: level posteriors, fragments and captures of the test cells (joint posteriors of the test
+        # pass; without joint states, from their fragments with the training cells of their time as prior)
+        cr = model.chrom_regions
+        if cr_test is not None:
+            model.chrom_regions = dict(cr, **{k: cr_test[k] for k in ('post_c', 'capture', 'Ym')})
+        else:
+            from CardamomOT.multiome.fragments import Fragments, fragment_posteriors
+            fr_t = Fragments(p, list(adata.var_names), copies=model.atac_copies)
+            Y_t, q_t = fr_t.cells(adata.obs_names, adata.obs)
+            model.chrom_regions = dict(cr, post_c=fragment_posteriors(
+                fr_t.mem.loglik(Y_t, q_t, cr['levels']), cr['levels'], cr['post_c'], train['cell_times'],
+                adata.obs['time'].to_numpy(dtype=float)))
 
     # ─── RESTRICTED POST-PROCESSING: ESTIMATE TRAJECTORIES + KON_THETA ──
     # Runs only the estimate_trajectories step (updates protein paths along the
@@ -358,12 +385,6 @@ def test_pass(p, opts, adata, cardamom_dir, removed=()):
         print(f"[infer_test] Error saving trajectory outputs: {e}")
         sys.exit(1)
 
-    # Keep copies before simulate_network overwrites model.prot / model.kon_theta
-    prot_traj_test = model.prot.copy()
-    times_data_test = model.times_data.copy()
-    kon_beta_test = model.kon_beta.copy()
-    kon_theta_test = model.kon_theta.copy()
-    rna_test = model.rna.copy()
     real_idx_test = np.asarray(model.traj_real_idx).copy()  # test cell behind each trajectory state
 
     # ─── SIMULATION TIMES ────────────────────────────────────────────────
@@ -401,86 +422,54 @@ def test_pass(p, opts, adata, cardamom_dir, removed=()):
         print(f"[infer_test] Error saving simulation outputs: {e}")
         sys.exit(1)
 
-    # ─── BUILD ANNDATA COMPARISON OBJECTS ────────────────────────────────
-    print("[infer_test] Building AnnData comparison objects...")
+    # ─── ARRAYS OF THE TEST STAGES (counts and fragments drawn by check_test_to_train) ──────────
     try:
-        ns = model.n_stimuli
-        G = adata.shape[1]   # number of genes (no stimulus)
-
-
-        vect_kon_beta = kon_beta_test + 1e-6        # (N_traj, G_tot)
-        vect_kon_theta = kon_theta_test + 1e-6
-        vect_kon_sim = model.kon_theta + 1e-6       # (N_sim, G_tot) after simulation
-
-        # Helper: NB sample matrix of shape (G, N) (per-sample mixtures if any)
-        def _nb_sample(kon, times_vec, sample_idx=None, depth=None):
-            n_cells = kon.shape[0]
-            k1c, cc = nb_cell_parameters(model.a, sample_idx)
-            sd = 1.0 if depth is None else depth[:, None]  # depth_model: NB(k s, c) or NB(k, c / s)
-            n_param, p_param = nb_numpy_params((k1c + 1e-6) * kon, cc, sd, model.depth_model)
-            n_param, p_param = n_param[:, ns:].T, np.broadcast_to(p_param, n_param.shape)[:, ns:].T  # (G, N)
-            n_param = np.maximum(n_param, 1e-6)
-            p_param = np.clip(p_param, 1e-6, 1 - 1e-6)
-            counts = np.random.negative_binomial(n_param, p_param)
-            out = np.zeros((G + 1, n_cells))
-            out[0, :] = times_vec
-            out[1:, :] = counts
-            return out
-
-        s_test = np.asarray(model.samples_data).astype(int) if model.samples_data is not None else None
-        N0 = int(np.sum(times_simulation_test == times_simulation_test[0]))
-        s_sim = None if s_test is None else np.tile(s_test[:N0], len(times_simulation_test) // N0)
-        # Depth factors: states / simulated cells drawn at the depth of the test cells they mimic
-        depth_cells = (adata.obs['depth_factor'].values.astype(float)
-                       if (model.use_depth_factor and 'depth_factor' in adata.obs) else None)
-        d_tr = state_depth(depth_cells, real_idx_test)
-        d_sim = simulation_depth(depth_cells, real_idx_test, times_data_test, times_simulation_test)
-        data_beta = _nb_sample(vect_kon_beta, times_data_test, s_test[:len(vect_kon_beta)] if s_test is not None else None, d_tr)
-        data_netw_theta = _nb_sample(vect_kon_theta, times_data_test, s_test[:len(vect_kon_theta)] if s_test is not None else None, d_tr)
-        data_sim = _nb_sample(vect_kon_sim, times_simulation_test, s_sim, d_sim)
-        # Depth each draw was taken at: the report divides data and draws by it (cell_depth_for_representation)
-        depth_of = {k: np.ravel(v) for k, v in (('beta', d_tr), ('theta', d_tr), ('sim', d_sim)) if v is not None}
-
-        # RNA trajectory data
-        data_rna_traj = np.zeros((G + 1, rna_test.shape[0]))
-        data_rna_traj[0, :] = times_data_test
-        data_rna_traj[1:, :] = rna_test[:, ns:].T
-        if d_tr is not None:  # counts of the real test cells (the inference works at the reference depth)
-            data_rna_traj[1:, :] *= np.ravel(d_tr)[None, :]
-
-        stim = model.stimulus
-        prior = model.prior_network_pen
-
-        def _make_adata(matrix_2d, obs_times, suffix, rows_s=None):
-            """matrix_2d: (G, N) — rows=genes, cols=cells; rows_s: test sample index of each row."""
-            a = ad.AnnData(X=matrix_2d.T)
-            a.var = adata.var.copy()
-            a.obs['time'] = obs_times
-            if rows_s is not None and len(rows_s) == a.n_obs:
-                a.obs['dataset_id'] = np.asarray(test_ids).astype(str)[np.minimum(np.asarray(rows_s, dtype=int),
-                                                                                   len(test_ids) - 1)]
-                from CardamomOT.condition_genes import mask_stage
-                mask_stage(a, adata, model_draws=suffix != 'rna_traj')  # genes outside each sample's condition: 0
-            if suffix in depth_of:
-                a.obs['depth_factor'] = depth_of[suffix]
-            if suffix == 'rna_traj' and d_tr is not None:
-                a.obs['depth_factor'] = np.ravel(d_tr)  # depth of the real test cell behind each state
-            a.write(os.path.join(cardamom_dir,
-                                 f'adata_{suffix}_test_stim{stim}_prior{prior}.h5ad'))
-            print(f"[infer_test] Saved adata_{suffix}_test_stim{stim}_prior{prior}.h5ad")
-
-        _make_adata(data_beta[1:], times_data_test, 'beta', s_test)
-        _make_adata(data_netw_theta[1:], times_data_test, 'theta', s_test)
-        _make_adata(data_sim[1:], times_simulation_test, 'sim', s_sim)
-        _make_adata(data_rna_traj[1:], times_data_test, 'rna_traj', s_test)
-        _make_adata(prot_traj_test[:, ns:].T, times_data_test, 'prot_traj')
-        _make_adata(model.prot[:, ns:].T, times_simulation_test, 'prot_simul')
-
-        print(f"[infer_test] All AnnData objects saved to {cardamom_dir}")
+        np.save(os.path.join(cardamom_dir, 'data_traj_real_idx_test'), real_idx_test)
+        np.save(os.path.join(cardamom_dir, 'mixture_parameters_test'), model.a)  # mixtures of the test samples
+        # Multiome: levels of the joint basins of the test cells, chromatin of the test simulation
+        lv_path = os.path.join(cardamom_dir, 'chrom_levels_test.npy')
+        cs_path = os.path.join(cardamom_dir, 'data_chrom_simul_test.npy')
+        multi = bool(model.joint_states) and os.path.exists(os.path.join(cardamom_dir, 'chromatin_mixture.npz'))
+        for path, arr in ((lv_path, model._region_levels(np.arange(adata.n_obs)) if multi else None),
+                          (cs_path, model.chrom_simul if multi else None)):
+            if arr is not None:
+                np.save(path, arr)
+            elif os.path.exists(path):
+                os.remove(path)  # of an earlier multiome run
+        print("[infer_test] Saved the arrays of the test stages (drawn by check_test_to_train)")
     except Exception as e:
         import traceback; traceback.print_exc()
-        print(f"[infer_test] Error building AnnData objects: {e}")
+        print(f"[infer_test] Error saving the arrays of the test stages: {e}")
         sys.exit(1)
+
+
+def test_joint_inputs(p, model, adata, cardamom_dir):
+    """
+    Multiome inputs of the test pass (NetworkModel.infer_test, argument joint): joint states of the training and
+    regions of the mixture (chromatin_mixture.npz), fragments and captures of the test cells, chromatin network of
+    infer_network_structure (chromatin_network.npz) and the ratios of the scales of its term in the transport at the
+    last iteration (chrom_context.npz); None without multiome or joint states.
+    """
+    from CardamomOT.multiome import load_joint_states, load_chromatin_regions
+    from CardamomOT.multiome.fragments import Fragments
+    if not model.multiome or not os.path.exists(os.path.join(cardamom_dir, 'chromatin_mixture.npz')):
+        return None
+    states = load_joint_states(cardamom_dir, list(adata.var_names), model.n_stimuli)
+    if not states:
+        return None
+    regions = load_chromatin_regions(cardamom_dir)
+    Ym, q = Fragments(p, list(adata.var_names), copies=model.atac_copies).cells(adata.obs_names, adata.obs)
+    model.chrom_regions = regions
+    net = model.chrom_net if model.load_chrom_net(cardamom_dir) else None
+    ratio = {}
+    cc = os.path.join(cardamom_dir, 'chrom_context.npz')
+    if os.path.exists(cc):
+        z = np.load(cc)
+        ratio = {(int(a), int(b), int(c)): float(r) for a, b, c, r in zip(z['sample'], z['t_from'], z['t_to'], z['ratio'])}
+    print(f"[infer_test] Multiome: {len(states)} genes with chromatin modules, {len(regions['levels'])} modules "
+          f"({Ym.shape[1]} member peaks); chromatin network "
+          + ("of infer_network_structure" if net is not None else "absent") + f", {len(ratio)} interval scales")
+    return dict(states=states, regions=regions, Ym=Ym, q=q, net=net, ratio=ratio)
 
 
 def load_train_arrays(p, cardamom_dir, train_ids):
@@ -498,8 +487,6 @@ def load_train_arrays(p, cardamom_dir, train_ids):
         print(f"[infer_test] Error: {', '.join(missing) or 'data_train.h5ad'} missing (rerun infer_network_structure)")
         sys.exit(1)
     train = {k: np.load(v) for k, v in paths.items()}
-    kappa_path = os.path.join(cardamom_dir, 'net_kappa.npy')  # kappa of the prior per (training sample, gene)
-    train['net_kappa'] = np.load(kappa_path) if os.path.exists(kappa_path) else None
     obs = ad.read_h5ad(train_path, backed='r').obs
     train['cell_times'] = obs['time'].to_numpy(dtype=float)
     if len(train['cell_times']) != train['basins_final'].shape[0]:
@@ -584,14 +571,15 @@ def validation_pass(p, opts, adata_rem, removed, refs, cardamom_dir):
             s_obs, t_cells = cells.obs['depth_factor'].to_numpy(dtype=float), cells.obs['time'].to_numpy(dtype=float)
             t_sim = np.asarray(m.times_simul, dtype=float)
             depth = np.empty(n_sim)
+            rng_d = np.random.default_rng(m._simulation_seed())
             for t in np.unique(t_sim):
                 rows = t_sim == t
-                depth[rows] = np.random.choice(s_obs[t_cells == t_obs[np.argmin(np.abs(t_obs - t))]], int(rows.sum()))
+                depth[rows] = rng_d.choice(s_obs[t_cells == t_obs[np.argmin(np.abs(t_obs - t))]], int(rows.sum()))
         sd_ = 1.0 if depth is None else depth[:, None]
         n_param, p_param = nb_numpy_params((k1c + 1e-6) * kon, cc, sd_, m.depth_model)
         n_param = np.maximum(n_param[:, ns:], 1e-6)
         p_param = np.clip(np.broadcast_to(p_param, (n_sim, p_param.shape[-1]))[:, ns:], 1e-6, 1 - 1e-6)
-        x = np.random.negative_binomial(n_param, p_param)
+        x = common_nb(n_param, p_param, common_uniforms(m._simulation_seed(), n_param.shape, 18))
         a = ad.AnnData(X=x.astype(float))
         if depth is not None:  # depth of the draw (representation of the report)
             a.obs['depth_factor'] = depth

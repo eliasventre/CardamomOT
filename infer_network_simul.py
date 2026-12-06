@@ -15,7 +15,11 @@ sheet)
 Required input files:
     - Data/data_<split>.h5ad: count matrix with temporal information
     - cardamom/inter.npy, basal.npy: inferred network parameters
-    - cardamom/mixture_parameters.npy: burst kinetics parameters
+    - cardamom/mixture_parameters.npy, mixture_transit_nodes.npy: burst kinetics parameters, transition levels
+    - cardamom/modes_final.npy: final basins of the real cells (levels), from infer_network_structure
+    - cardamom/gates_final.npz (multiome): gates of the final joint basins, from infer_network_structure
+    - cardamom/destination_targets.npz: targets of the real cells other than their levels (transit_destination_targets,
+      multiome), from infer_network_structure
     - cardamom/ref_network.csv: optional reference network (tab-separated)
 
 Output files:
@@ -24,6 +28,8 @@ Output files:
     - cardamom/importance_simul.npy: signed importance of each regulation of the simulation network (reports)
     - cardamom/ratios.npy: parameter ratios
     - cardamom/degradations_temporal.npy: temporal degradation rates
+    - cardamom/data_prot_ref.npy: unitary reference proteins of the refine SDE (ODE, protein-only PDMP with
+      inference_mrnas_direct), those of the simulations and of the proliferation MLP, if any
     - cardamom/data_state_rates.npz: birth and death rates of the trajectory states, consistent with the net growth
       of the states (R_opt of fit_network, or the prior net rates: use_recomputed_proliferation) and closest to the
       prior ones (used for the dilution here and in the simulations, and as
@@ -92,7 +98,22 @@ def main(argv):
         model.basal = load_network_array(os.path.join(p, 'cardamomOT', 'basal.npy'))
         model.inter = load_network_array(os.path.join(p, 'cardamomOT', 'inter.npy'))
         model.a = np.load(os.path.join(p, 'cardamomOT', 'mixture_parameters.npy'))
-        model.modes = np.load(os.path.join(p, 'cardamomOT', 'modes.npy'))
+        model.transit_nodes = np.load(os.path.join(p, 'cardamomOT', 'mixture_transit_nodes.npy'))
+        gate_path = os.path.join(p, 'cardamomOT', 'gates_final.npz')  # multiome: gates of the final joint basins
+        if os.path.exists(gate_path):
+            # Multiome: joint states, regions and fragments, chromatin network of infer_network_structure
+            from CardamomOT.multiome import attach_atac, load_chromatin_regions, load_joint_states
+            model.set_joint_states(load_joint_states(os.path.join(p, 'cardamomOT'), list(adata.var_names),
+                                                     model.n_stimuli), adata.n_obs, adata.shape[1] + model.n_stimuli)
+            regions = load_chromatin_regions(os.path.join(p, 'cardamomOT'))
+            if model.joint_states and regions is not None:
+                atac = attach_atac(model, adata, p, verb=False)
+                from CardamomOT.multiome.mixture import with_fragments
+                model.chrom_regions = with_fragments(regions, atac)
+                model.load_chrom_net(os.path.join(p, 'cardamomOT'))
+            with np.load(gate_path) as z:  # gates of the final joint basins (after set_joint_states)
+                model.cell_gates, model.cell_gates_soft = z['hard'], z['soft']
+        model.modes = np.load(os.path.join(p, 'cardamomOT', 'modes_final.npy'))  # final basins (fit_network)
         model.prot = np.load(os.path.join(p, 'cardamomOT', 'data_prot.npy'))
         # Observed proteins (rescaled by infer_network_structure): references of the free-running fit, also for the ODE
         model.proteins_observed = os.path.exists(os.path.join(p, 'Data', 'data_prot.h5ad'))
@@ -120,6 +141,12 @@ def main(argv):
             soft = np.load(soft_path)
             model.modes_soft = soft['modes_soft']
             model.posteriors_soft = soft['posteriors_soft'].astype(float)
+        dest_path = os.path.join(p, 'cardamomOT', 'destination_targets.npz')
+        if os.path.exists(dest_path):  # targets of the levels (destination, chromatin), from infer_network_structure
+            dest = np.load(dest_path)
+            model.modes_target = dest['modes_target']
+            model.level_targets = dest['level_targets'].astype(float)
+            model.modes_soft_target = dest['modes_soft_target'] if 'modes_soft_target' in dest else None
         model._load_ot_constraints(adata)
         model.set_real_cells(adata)  # observed modes and mRNA compared with the free-running fit
         # Per-sample schedules and source rates of the intervals, as in fit_network
@@ -292,7 +319,8 @@ def main(argv):
             from CardamomOT.inference.sigma import save_sigma_spec_grn
             save_sigma_spec_grn(cardamom_dir, model._spec_grn())
         model.save_state_rates(cardamom_dir)  # birth / death of the states (consistent with R_states): dilution of the simulations
-        model.save_prot_factor(cardamom_dir)  # proteins in the units of the refined network (rescaled ones), if any
+        model.save_prot_ref(cardamom_dir)  # unitary reference proteins of the simulations and of the MLP, if any
+        model.save_chrom_net(cardamom_dir, simul=True)  # multiome: chromatin network of the refinement, if any
         # Proliferation model of an earlier run (single or per condition) removed before saving the new one
         import glob
         for f in glob.glob(os.path.join(cardamom_dir, 'prolif_network*.pt')) + [

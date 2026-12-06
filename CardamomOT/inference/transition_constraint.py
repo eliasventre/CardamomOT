@@ -15,7 +15,9 @@ of Chizat et al. 2018, Math Comp 87:2563): W_ab = (P_ab m_a / S0_ab)^f_T, S0 the
 m_a = (sum_b S0_ab^(1 - f_T) P_ab^f_T)^(1 / (1 - f_T)). f_T = 1: KL projection on {S_ab = P_ab S_a.} (iterative Bregman
 projections, Benamou et al. 2015, SIAM J Sci Comput 37:A1111), m_a = exp sum_b P_ab log(S0_ab / P_ab); f_T = 0: POT's
 plan. Source types none of whose reachable types (P_ab > REACH) is in the target batch are left free (the model of the
-types cannot tell where they go). Relaxed constraint (f_T < 1): the transitions the model forbids keep the probability
+types cannot tell where they go). Unknown rates (empty in transition_rates, NaN): the split of their source type is left
+free (no block constraint on its row), and they count as 0 in the split of the other types (a return within the
+interval, second order). Relaxed constraint (f_T < 1): the transitions the model forbids keep the probability
 FLOOR_RELAXED (penalised by lambda log(F / FLOOR_RELAXED), w setting how much they may occur); exact split (f_T = 1):
 forbidden, target types no source of the batch can reach being left free.
 """
@@ -30,24 +32,31 @@ REACH = 1e-9   # P_ab above which type b is reachable from type a
 
 def forward_split(Q, r, dt):
     """(K, K) forward split of the descendants of each type after dt: rows of exp(G dt), G = Q - diag(Q 1) + diag(r)
-    (diagonal of Q ignored), normalised."""
+    (diagonal of Q ignored), normalised. Unknown rates (NaN) count as 0; the rows of the types with an unknown outgoing
+    rate are NaN (split left free, _targets)."""
     Q = np.array(Q, dtype=float)
     np.fill_diagonal(Q, 0.0)
+    unknown = np.isnan(Q)
+    Q[unknown] = 0.0
     E = expm((Q - np.diag(Q.sum(axis=1)) + np.diag(np.asarray(r, dtype=float))) * dt)
     E = np.clip(E, 0.0, None)
-    return E / np.maximum(E.sum(axis=1, keepdims=True), 1e-300)
+    P = E / np.maximum(E.sum(axis=1, keepdims=True), 1e-300)
+    P[unknown.any(axis=1)] = np.nan
+    return P
 
 
 def _targets(P, src_type, tgt_type, K, relaxed=False):
     """
     Constrained blocks of a batch: (split P of each source type restricted to the constrained target types,
     renormalised and floored (K, K), constrained source types (K,), constrained target types (K,)). A source type is
-    constrained if present with a reachable target type in the batch. relaxed (f_T < 1): the transitions the model
-    forbids (or makes rarer than FLOOR_RELAXED) keep the probability FLOOR_RELAXED, penalised but possible; exact
-    split (f_T = 1): they stay forbidden, and a target type is constrained if fed by a source (a constrained source
-    type reaching it, or a free one).
+    constrained if present with a reachable target type in the batch, and its split known (rows of NaN: free).
+    relaxed (f_T < 1): the transitions the model forbids (or makes rarer than FLOOR_RELAXED) keep the probability
+    FLOOR_RELAXED, penalised but possible; exact split (f_T = 1): they stay forbidden, and a target type is constrained
+    if fed by a source (a constrained source type reaching it, or a free one).
     """
-    reach = np.asarray(P) > REACH
+    P = np.asarray(P, dtype=float)
+    P = np.where(np.isnan(P).any(axis=1, keepdims=True), 0.0, P)   # unknown split: no reachable type, source free
+    reach = P > REACH
     tgt_ok = np.bincount(tgt_type, minlength=K) > 0
     src_in = np.bincount(src_type, minlength=K) > 0
     src_ok = src_in & (reach & tgt_ok[None, :]).any(axis=1)
@@ -167,7 +176,9 @@ def correct_transitions(flows, labels, names=None):
     sum over its intervals and source types of S_a. KL(F_a || P_a(q)), F the realised split, P(q) the forward split of
     q + the stimulus part of the interval (TRANSk, kept; raw effects, the sum clipped at 0 as in the model) with the
     net rates of the interval, as growth is corrected from
-    the relaxed marginals. Returns {sample: dict(types, prescribed, corrected, intervals)}, rates {from: {to: h^-1}}.
+    the relaxed marginals; unknown prescribed rates (NaN: split of their source left free) are fitted too, from 0.
+    Returns {sample: dict(types, prescribed, corrected, intervals)}, rates {from: {to: h^-1}} (None: unknown, as the
+    rows of the model split of the free source types).
     """
     from scipy.optimize import minimize
     K = len(labels)
@@ -180,7 +191,7 @@ def correct_transitions(flows, labels, names=None):
             if key not in ivs:
                 base = np.zeros((K, K)) if f['base'] is None else np.array(f['base'], dtype=float)
                 stim = np.array(f['stim'], dtype=float) if 'stim' in f else np.array(f['Q'], dtype=float) - base
-                ivs[key] = dict(masses=np.zeros((K, K)), stim=stim, base=base,
+                ivs[key] = dict(masses=np.zeros((K, K)), stim=np.nan_to_num(stim), base=base,
                                 rates=np.asarray(f['rates'], dtype=float), dt=float(f['dt']), split=f['split'])
             ivs[key]['masses'] += f['masses']
         q0 = next(iter(ivs.values()))['base']
@@ -197,13 +208,14 @@ def correct_transitions(flows, labels, names=None):
                 L += np.sum(S[pos] * np.log(F[pos] / np.maximum(P[pos], 1e-300)))
             return L
 
-        res = minimize(loss, np.maximum(q0[off], 1e-6), method='L-BFGS-B', bounds=[(0.0, 1.0)] * int(off.sum()))
+        res = minimize(loss, np.maximum(np.nan_to_num(q0[off]), 1e-6), method='L-BFGS-B', bounds=[(0.0, 1.0)] * int(off.sum()))
         q = np.zeros((K, K))
         q[off] = res.x
         name = names[int(s)] if names is not None and 0 <= int(s) < len(names) else str(s)
-        as_dict = lambda M: {a: {b: float(M[i, j]) for j, b in enumerate(labels) if i != j} for i, a in enumerate(labels)}
+        num = lambda v: None if np.isnan(v) else float(v)
+        as_dict = lambda M: {a: {b: num(M[i, j]) for j, b in enumerate(labels) if i != j} for i, a in enumerate(labels)}
         out[name] = dict(types=list(labels), prescribed=as_dict(q0), corrected=as_dict(q), intervals=[
-            dict(t_from=k[0], t_to=k[1], model_split=iv['split'].tolist(),
+            dict(t_from=k[0], t_to=k[1], model_split=[[num(v) for v in row] for row in np.asarray(iv['split'], dtype=float)],
                  realised_split=(iv['masses'] / np.maximum(iv['masses'].sum(axis=1, keepdims=True), 1e-300)).tolist(),
                  corrected_split=forward_split(np.clip(q + iv['stim'], 0.0, None), iv['rates'], iv['dt']).tolist(),
                  source_mass=iv['masses'].sum(axis=1).tolist())
@@ -235,7 +247,9 @@ class TypeTransitions:
             print(f"Warning: cell type(s) {missing} not found in the transition_rates of "
                   f"{'the default' if name == 'default' else 'sample ' + str(name)}: ignored")
             return None
-        return np.clip(df.loc[self.labels, self.labels].to_numpy(dtype=float), 0.0, None)
+        M = np.clip(df.loc[self.labels, self.labels].to_numpy(dtype=float), 0.0, None)   # NaN kept: unknown rate
+        np.fill_diagonal(M, 0.0)   # diagonal ignored (an empty one does not free its type)
+        return M
 
     def matrix(self, sample, t_to):
         from ..stimulus_rates import cell_values

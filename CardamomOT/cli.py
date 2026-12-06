@@ -1,7 +1,7 @@
 """Command-line interface of CardamomOT (console command ``cardamomot``).
 
 The pipeline takes the project directory and, optionally, the hard-to-calibrate parameters (in this
-order) --stimulus, --prior, --mean-forcing, --force-basins, --temporal-basins. Everything else (split,
+order) --stimulus, --prior, --force-basins, --temporal-basins. Everything else (split,
 gene selection, literature prior, test, perturbations, proliferation, species...) is a parameter of
 NetworkModel (CardamomOT/model/base.py), fixed per project in the model_parameters sheet of
 Data/CardamomOT_inputs.xlsx. Precedence: default < workbook < command-line option.
@@ -16,7 +16,7 @@ Usage examples
   cardamomot run data/myproject
 
   # a single step
-  cardamomot step infer_mixture -i data/myproject --mean-forcing 0.5
+  cardamomot step infer_mixture -i data/myproject --force-basins 0.5
 """
 
 from __future__ import annotations
@@ -42,11 +42,16 @@ def pipeline_steps(cfg, project=None) -> List[str]:
     """Steps of a run given the configured NetworkModel `cfg` (pipeline parameters) of `project`."""
     # Proliferation rates first: the depth step estimates the association of the depth with the birth rate
     steps = (['get_proliferation_rates'] if cfg.estimate_proliferation_rates else []) + ['estimate_cell_depth']
+    if cfg.multiome:  # capture of the ATAC data of each cell, read by the joint mixture
+        steps.append('estimate_atac_capture')
     # Classical OT on the train cells before the selection (wot_granger uses its couplings)
     steps += ['split_dataset'] + (['run_classical_OT'] if cfg.run_classical_OT else []) + ['select_genes']
-    # The selection builds the literature prior only with literature_selection and a hard prior
-    lit_selection = cfg.select_genes and cfg.literature_selection and cfg.prior_network_pen == 0
-    if cfg.build_prior_network and not lit_selection:
+    if cfg.multiome:  # peaks of the selected genes, read by the joint mixture and the chromatin prior
+        steps.append('select_regions')
+    # GRN prior: built by the selection with literature_selection and a hard prior, else by build_reference_network;
+    # multiome: build_reference_network also builds the prior of the chromatin network
+    from .run_options import grn_prior_by_selection
+    if (cfg.build_prior_network and not grn_prior_by_selection(cfg)) or cfg.multiome:
         steps.append('build_reference_network')
     steps += ['get_degradation_rates', 'infer_mixture', 'check_mixture_to_data', 'infer_network_structure',
               'infer_network_simul', 'simulate_network', 'check_sim_to_data']
@@ -134,13 +139,11 @@ def _run_pipeline_interactive(args: argparse.Namespace) -> None:
 
 
 def add_hard_options(parser: argparse.ArgumentParser) -> None:
-    """--stimulus, --prior, --mean-forcing, --force-basins, --temporal-basins (absent = workbook/default)."""
+    """--stimulus, --prior, --force-basins, --temporal-basins (absent = workbook/default)."""
     helps = {
         'stimulus': 'stimulus-edge penalisation in [0, 1] (model.stimulus)',
         'prior': 'weight of the edges absent from the literature prior cardamomOT/ref_network.csv '
                  '(0 = hard constraint, sparse; 1 = prior ignored) (model.prior_network_pen)',
-        'mean-forcing': 'mean-forcing intensity of the CEM masses of the NB mixture, only with hard_em '
-                        '(off by default) (model.mean_forcing_em)',
         'force-basins': 'preservation of the NB basin weights (initial basins of the mixture and network '
                         'inference), in [0, 1] (model.force_basins)',
         'temporal-basins': 'temporal consistency of the basins, 0 or 1 (model.temporal_basins)',
