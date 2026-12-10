@@ -1,29 +1,29 @@
 classifier,version,cell_type,share,recall,n_cells
 ,observed,Extraembryonic_Endoderm,0.17269544924154026,,296
 random forest,data (cross-validated),Extraembryonic_Endoderm,0.1779463243873979,0.7871621621621622,296
-random forest,data permuted within modes,Extraembryonic_Endoderm,0.17152858809801633,0.6013513513513513,296
-random forest,model draws,Extraembryonic_Endoderm,0.1779463243873979,0.5472972972972973,296
+random forest,data permuted within modes,Extraembryonic_Endoderm,0.17677946324387397,0.8513513513513513,296
+random forest,model draws,Extraembryonic_Endoderm,0.16861143523920655,0.8412162162162162,296
 logistic regression,data (cross-validated),Extraembryonic_Endoderm,0.16861143523920655,0.8378378378378378,296
-logistic regression,data permuted within modes,Extraembryonic_Endoderm,0.1674445740956826,0.6148648648648649,296
-logistic regression,model draws,Extraembryonic_Endoderm,0.20653442240373396,0.5743243243243243,296
+logistic regression,data permuted within modes,Extraembryonic_Endoderm,0.17911318553092181,0.8986486486486487,296
+logistic regression,model draws,Extraembryonic_Endoderm,0.19953325554259044,0.8885135135135135,296
 ,observed,Neuroectoderm,0.1709451575262544,,293
 random forest,data (cross-validated),Neuroectoderm,0.14760793465577596,0.6757679180887372,293
-random forest,data permuted within modes,Neuroectoderm,0.161610268378063,0.447098976109215,293
-random forest,model draws,Neuroectoderm,0.15635939323220538,0.3651877133105802,293
+random forest,data permuted within modes,Neuroectoderm,0.15694282380396732,0.8088737201365188,293
+random forest,model draws,Neuroectoderm,0.1557759626604434,0.7747440273037542,293
 logistic regression,data (cross-validated),Neuroectoderm,0.1645274212368728,0.8122866894197952,293
-logistic regression,data permuted within modes,Neuroectoderm,0.16102683780630106,0.4709897610921502,293
-logistic regression,model draws,Neuroectoderm,0.1633605600933489,0.3447098976109215,293
+logistic regression,data permuted within modes,Neuroectoderm,0.17036172695449242,0.8805460750853242,293
+logistic regression,model draws,Neuroectoderm,0.16569428238039674,0.7440273037542662,293
 ,observed,Pluripotency,0.43990665110851807,,754
 random forest,data (cross-validated),Pluripotency,0.5221703617269545,0.9522546419098143,754
-random forest,data permuted within modes,Pluripotency,0.5099183197199533,0.8103448275862069,754
-random forest,model draws,Pluripotency,0.4982497082847141,0.7824933687002652,754
+random forest,data permuted within modes,Pluripotency,0.48191365227537925,0.9270557029177718,754
+random forest,model draws,Pluripotency,0.4953325554259043,0.9204244031830239,754
 logistic regression,data (cross-validated),Pluripotency,0.455659276546091,0.9350132625994695,754
-logistic regression,data permuted within modes,Pluripotency,0.426487747957993,0.6989389920424404,754
-logistic regression,model draws,Pluripotency,0.4136522753792299,0.6604774535809018,754
+logistic regression,data permuted within modes,Pluripotency,0.41831971995332556,0.8687002652519894,754
+logistic regression,model draws,Pluripotency,0.4194865810968495,0.830238726790451,754
 ,observed,Post-implantation_Epiblast,0.2164527421236873,,371
 random forest,data (cross-validated),Post-implantation_Epiblast,0.15227537922987164,0.5714285714285714,371
-random forest,data permuted within modes,Post-implantation_Epiblast,0.15694282380396732,0.32345013477088946,371
-random forest,model draws,Post-implantation_Epiblast,0.1674445740956826,0.3018867924528302,371
+random forest,data permuted within modes,Post-implantation_Epiblast,0.18436406067677946,0.6954177897574124,371
+random forest,model draws,Post-implantation_Epiblast,0.18028004667444575,0.6091644204851752,371
 logistic regression,data (cross-validated),Post-implantation_Epiblast,0.21120186697782964,0.7978436657681941,371
-logistic regression,data permuted within modes,Post-implantation_Epiblast,0.24504084014002334,0.4609164420485175,371
-logistic regression,model draws,Post-implantation_Epiblast,0.2164527421236873,0.38544474393531,371
+logistic regression,data permuted within modes,Post-implantation_Epiblast,0.2322053675612602,0.8274932614555256,371
+logistic regression,model draws,Post-implantation_Epiblast,0.21528588098016335,0.6684636118598383,371

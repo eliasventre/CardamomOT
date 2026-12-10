@@ -16,7 +16,9 @@ Gamma increments with the mean and variance of the bursts, or their diffusion li
           the observed mRNA (normalised as m) are then compared too, the modes alone not setting the mRNA speed d0;
           with mrna_dilution, d0 + b in place of d0 in the mRNA equation (same levels kon, d0 a pure decay rate)
 With the 'kappa' of a group (sample), the protein synthesis of each model is multiplied by g = exp(kappa b) (mRNA
-content of growing cells: d1 g kon, protein bursts g times larger, translation d1 g m).
+content of growing cells: d1 g kon, protein bursts g times larger, translation d1 g m). With its 'delta' (dispersion
+per mode), the bursts of the SDEs are f = e^{delta (1 - sigma)} times more frequent and smaller (same mean), sigma read
+from kon: the noise terms above divided by f.
 Bursty PDMP and its diffusion limit: Herbach et al. 2017 (BMC Syst. Biol.); free-running training of a neural
 SDE: Kidger et al. 2021 (ICML), with Sinkhorn divergences (Feydy et al. 2019, AISTATS; geomloss).
 """
@@ -45,7 +47,7 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                      max_horizon=None, horizon_growth=2.0, n_windows=10, n_cond=1, d1_ref=None, eps_ref=None, only_max_horizon=False,
                      blur=0.05, noise='gamma', scale_p=1.0, seed=0, verb=False, spec=None, support_tol=0.0,
                      mrna_dilution=False, prot_weight=0.0, kon_weight=1.0,
-                     mrna_weight=1.0, free_theta=False, lam_l1=0.0, first_start_only=False,
+                     mrna_weight=1.0, free_theta=False, lam_l1=0.0, first_start_only=False, final_from_start=False,
                      qut_level=None, qut_reps=20, null_epochs=10, sink_scaling=0.9, mode_cost='ce',
                      ce_eps=0.05, init_weight=None, lr_rates=None, lr_decay=1.0, lr_min_frac=1.0, bptt=None,
                      adaptive=False, qut_reps_adaptive=10, null_epochs_adaptive=3, qut_cells=None,
@@ -66,7 +68,8 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         are then targets of sigma (gated_targets) and each gate weighs the cost of its cell, gate x C(sigma, u)
         ('hard_gate' those of the hard modes; the simulated sigma ungated), the gates following their targets in the
         permutations of the QUT,
-        'k_lo', 'k_hi', 'k1' (G,),
+        'k_lo', 'k_hi', 'k1' (G,), 'delta' (optional, (G,)) log(c_low / c_high) of the dispersion per mode (bursts
+        e^{delta (1 - sigma)} times more frequent and smaller at sigma, read from kon; None: shared rate),
         'stim' (T - 1, ns) stimulus of each interval, 'stim0' (ns,) stimulus at the first observed time, 'idx' index of its basal / network rows, 'cond' index of its
         kinetics (network condition, 0 .. n_cond - 1: d1, eps and scale per condition),
         'start_ok' (T,) bool times observed for the sample (windows start only there and span its observed intervals,
@@ -92,9 +95,11 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
     batch; scale_p: protein level of a kon of 1 (scale_proteins, also for the normalised mRNA); spec: families of the
     GRN sigma (sigma.py, model_learning_grn), None = logistic. mrna_dilution: the mRNA
     ('sde2') relaxes at d0 + b, the bursts at rate kon k1 (d0 + b) (same levels), d0 = d1 / eps
-    staying a pure decay rate. prot_weight > 0: + prot_weight x debiased Sinkhorn, at the last time of each window,
-    between the simulated proteins and the trajectory states 'X' of that time (reference proteins: reconstructed by
-    fit_network, unitary for the ODE, or observed), per gene in units of their standard deviation. kon_weight,
+    staying a pure decay rate. prot_weight > 0: + prot_weight x, at every reached observed time (as kon, same time weights),
+    under the plan of the kon term (fixed, its coupling), 1/2 |P - Y|^2 per gene in units of the standard deviation of
+    the trajectory states 'X', between each simulated cell and the reference proteins 'prot_targets' of the observed
+    cells it is coupled to (reference proteins: reconstructed by fit_network, unitary for the ODE, or observed; nan
+    for the cells reached by no state: unconstrained); gradient through the simulated proteins only. kon_weight,
     mrna_weight: weights of the Sinkhorn on the kon of the observed modes and ('sde2') on the observed mRNA, the gene
     weights of the end of ot_gene_weight_schedule in fit_network: positions tau = (kon - k_lo) / (k_hi - k_lo), genes
     equally weighted (mRNA in the same units, x scale_p); null_dev_weights (ot_gene_weight_schedule), in units of the
@@ -123,7 +128,10 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
     horizon, cosine decay down to lr_min_frac x the peak within the horizon (1: constant). bptt: truncated
     backpropagation, the simulated states detached every bptt intervals of a window (None: through the whole window). first_start_only: every window
     starts at the first observed time of each group (only the initial states of the trajectories are used), the
-    curriculum lengthening it up to max_horizon. adaptive (free_theta with qut_level): second pass, adaptive lasso
+    curriculum lengthening it up to max_horizon. final_from_start: after the curriculum, when the time course has more
+    observed intervals than max_horizon, epochs more on a single window over the whole time course from the first
+    observed time (each stretch of bptt intervals starting from the states the model carries, as in the simulations,
+    instead of the trajectory states). adaptive (free_theta with qut_level): second pass, adaptive lasso
     on the support of the first one, weights 1 / |theta_1| (warm start), at its own QUT per target j: qut_level-quantile
     of max_g |theta_1,gj| |dL/dtheta_gj| at the null model of j given the first pass (column j of theta set to 0, its
     basal refitted, the other targets as fitted; the observations of j permuted), whose simulated cells are
@@ -247,6 +255,9 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
             fam_c.setdefault(key, []).append(r)
         c_factor = [None]  # scale of the chromatin term, fixed at its first evaluation
 
+    if prot_weight > 0 and any(g.get('prot_targets') is None for g in groups):
+        raise ValueError("fit_free_running with prot_weight > 0: reference proteins of the observed cells "
+                         "('prot_targets') missing")
     if prot_weight > 0:  # per-gene units of the protein distances (reference states at the observed times)
         allp = np.concatenate([g['X'][t][:, ns:] for g in groups for t in np.flatnonzero(g['start_ok'])])
         sdp = torch.tensor(np.maximum(allp.std(axis=0), 0.05 * scale_p), dtype=f64)
@@ -257,6 +268,20 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
     tens = [dict(k_lo=torch.tensor(g['k_lo'], dtype=f64), k_hi=torch.tensor(g['k_hi'], dtype=f64),
                  k1=torch.tensor(np.maximum(g['k1'], 1e-8), dtype=f64))
             for g in groups]
+    for g, c in zip(groups, tens):  # dispersion per mode: burst factor f = e^{delta (1 - sigma)} read from kon
+        if g.get('delta') is not None:
+            span = np.asarray(g['k_hi'], dtype=float) - np.asarray(g['k_lo'], dtype=float)
+            inv = np.where(span > 1e-12, 1.0 / np.maximum(span, 1e-12), 0.0)
+            c['f_inv'] = torch.tensor(inv, dtype=f64)
+            c['f_delta'] = torch.tensor(np.where(inv > 0, np.asarray(g['delta'], dtype=float), 0.0), dtype=f64)
+
+    def burst_f(gi, kon):
+        """Burst factor (W, n, G) at kon: bursts f times more frequent and smaller than in the high mode (dispersion
+        per mode), sigma read from kon itself; 1.0 without."""
+        c = tens[gi]
+        if 'f_delta' not in c:
+            return 1.0
+        return torch.exp(c['f_delta'] * (1.0 - ((kon - c['k_lo']) * c['f_inv']).clamp(0.0, 1.0)))
 
     def units(gi, g, mrna=False):
         """Per-gene units of the kon (mrna False) and normalised mRNA (mrna True) distances of group gi, as the gene
@@ -398,12 +423,15 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
             gk = torch.exp(g['kappa'] * b)[..., None] if g.get('kappa') else 1.0
             if mode == 'sde2':
                 d0 = d / e + b[..., None] if mrna_dilution else d / e  # mRNA relaxation (mrna_dilution: d0 + b)
-                # mRNA bursts of rate kon k1 d0 and mean size 1 / k1 (normalised), proteins translated from them
-                Mn = torch.relu(Mn * torch.exp(-d0 * h) + bursts(kon * k1 * d0, scale_p / k1, h)) * gmask
+                # mRNA bursts of rate kon k1 d0 f and mean size 1 / (k1 f) (normalised), proteins translated from them
+                fz = burst_f(gi, kon)
+                Mn = torch.relu(Mn * torch.exp(-d0 * h) + bursts(kon * k1 * d0 * fz, scale_p / (k1 * fz), h)) * gmask
                 P_new = P * decay_p + d * gk * Mn * (1 - decay_p) / dp
             elif mode == 'sde1':
-                # protein bursts of rate kon k1 d0 and mean size d1 / (d0 k1) = eps / k1 (times g)
-                P_new = P * decay_p + bursts(kon * k1 * d / e, scale_p * e / k1 * gk, h) * (1 - decay_p) / (dp * h)
+                # protein bursts of rate kon k1 d0 f and mean size d1 / (d0 k1 f) = eps / (k1 f) (times g)
+                fz = burst_f(gi, kon)
+                P_new = P * decay_p + bursts(kon * k1 * d / e * fz, scale_p * e / (k1 * fz) * gk, h) * \
+                    (1 - decay_p) / (dp * h)
             else:
                 P_new = P * decay_p + d * gk * scale_p * kon * (1 - decay_p) / dp
             P = torch.relu(torch.where(keep, P_new, P))
@@ -417,6 +445,10 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
     def kon_targets(g, t, i):
         """Observed kon (len(i), G - ns) of the cells i at time t."""
         return g['targets'][t][i][:, ns:]
+
+    def prot_targets(g, t, i):
+        """Reference proteins (len(i), G - ns) of the observed cells i at time t ('prot_targets'), nan without."""
+        return g['prot_targets'][t][i][:, ns:]
 
     def target_gates(g, t, i):
         """Gates (len(i), G - ns) of the observed cells i at time t ('gate_Y', multiome), None without."""
@@ -521,14 +553,14 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
             f = -e * torch.logsumexp((g_[:, None, :] - Cd) / e + lb[:, None, :], dim=2)
         return torch.exp((f[:, :, None] + g_[:, None, :] - Cd) / e + la[:, :, None] + lb[:, None, :]), f
 
-    def ot_ce(a, sig, b, tau, gw, gi=0, plan=False, C_extra=None, gt=None):
+    def ot_ce(a, sig, b, tau, gw, gi=0, plan=False, C_extra=None, gt=None, with_plan=False):
         """Entropic OT (B batches) between sigma (B, N, Gt) of weights a (B, N) and targets tau (B, M, Gt) of weights
         b (B, M), ground cost the weighted network cost (cross-entropy, or the ordinal cost: sum of the cross-entropies
         of the two warps of group gi, both linear in their targets; gw (Gt,), mode_weights); value <pi, C>, gradient
         pi in C and the dual potential f in the weights a (envelope of the entropic OT: the branching weights); plan:
         the optimal plan pi (B, N, M) instead. C_extra (B, N, M): chromatin cost, added at the scale c_factor (fixed at its
         first evaluation: weight x the ratio of the spreads over the sources of the mode and chromatin costs). gt (B, M,
-        Gt) (multiome): gates of the targets, weights of their costs (tau targets of sigma)."""
+        Gt) (multiome): gates of the targets, weights of their costs (tau targets of sigma). with_plan: (value, plan)."""
         C = 0.0
         for sg, tg, wk in warped(gi, sig, tau):
             w_ = gw * wk if gt is None else gw * wk * gt
@@ -550,7 +582,8 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
             pi, f = entropic_plan(la, lb, C.detach(), ce_eps)
         if plan:
             return pi
-        return (pi * C).sum(dim=(1, 2)) + (f * (a - a.detach())).sum(dim=1)
+        val = (pi * C).sum(dim=(1, 2)) + (f * (a - a.detach())).sum(dim=1)
+        return (val, pi) if with_plan else val
 
     # null_dev_weights, per group, on the positions tau of the hard modes of its observed cells ('hard': the basins, as
     # the OT of fit_network; 'targets' without), all times together, as the last stage of ot_gene_weight_schedule: the
@@ -671,6 +704,10 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                     with torch.no_grad():
                         Km = kon_of(P_obs, gi, s, None if cs is None else gate_of(cs['C']))
                 logw = logw + dlogw
+                if ess_min[0] is not None:
+                    with torch.no_grad():
+                        w_ = torch.softmax(logw, dim=1)
+                        ess_min[0] = min(ess_min[0], float((1.0 / (w_ ** 2).sum(dim=1)).min()) / w_.shape[1])
                 obs = [w for w in range(W) if g['targets'][tw[w] + 1] is not None and len(g['targets'][tw[w] + 1])]
                 if not obs:
                     continue
@@ -696,7 +733,9 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                     pc = cs['Pc'][obs][:, :, None, :]                                          # (B, N, 1, R)
                     Cx = -torch.log(((1 - pc) * Lc[:, None, :, :, 0] + pc * Lc[:, None, :, :, 1]).clamp(min=1e-300)).sum(-1)
                     Cx = Cx - Cx.detach().min(dim=1, keepdim=True)[0]  # relative to the best source (same gradients)
-                if w_term['kon'] > 0 and mode_cost != 'euclidean':  # continuous sigma against the positions of the modes
+                pi_k = None  # plan of the kon term: coupling of the protein term
+                if (w_term['kon'] > 0 or prot_weight > 0) and mode_cost != 'euclidean':
+                    # continuous sigma against the positions of the modes
                     lo, hi = tens[gi]['k_lo'][ns:], tens[gi]['k_hi'][ns:]
                     span = torch.clamp(hi - lo, min=1e-12)
                     sig = ((kon_c - lo) / span).clamp(0.0, 1.0)
@@ -705,22 +744,29 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                         TW = torch.tensor(np.stack([warped_targets(gv(w), tw[w] + 1, i) for w, i in zip(obs, sel)]),
                                           dtype=f64)
                         tau = (TW[:, :, 0], TW[:, :, 1])
-                    loss = loss + w_term['kon'] * (wv * ot_ce(wts, sig, u, tau, mode_weights(gi, g), gi, C_extra=Cx,
-                                                              gt=gY)).sum()
-                elif w_term['kon'] > 0:
+                    v_k, pi_k = ot_ce(wts, sig, u, tau, mode_weights(gi, g), gi, C_extra=Cx, gt=gY, with_plan=True)
+                    if w_term['kon'] > 0:
+                        loss = loss + w_term['kon'] * (wv * v_k).sum()
+                elif w_term['kon'] > 0 or prot_weight > 0:
                     # Genes of the group's condition only (select_genes_per_condition): the others are not compared
                     gk = units(gi, g)
-                    loss = loss + w_term['kon'] * (wv * sink(wts, kon_c / gk, u, Y / gk)).sum()
-                fin = [j for j, w in enumerate(obs) if L[w] == k + 1]  # windows ending at this time
-                if prot_weight > 0 and fin:  # proximity to the reference proteins at the end of the window
-                    nX, wf = g['X'].shape[1], [obs[j] for j in fin]
-                    sel_p = [rng.choice(nX, M, replace=nX < M) if not full else np.arange(nX) for _ in wf]
-                    Yp = torch.tensor(np.stack([g['X'][tw[w] + 1][i][:, ns:] for w, i in zip(wf, sel_p)]), dtype=f64)
-                    up = torch.full(Yp.shape[:2], 1.0 / Yp.shape[1], dtype=f64) if g.get('w0') is None else \
-                        torch.softmax(torch.tensor(np.stack([np.asarray(g['w0'])[tw[w] + 1][i] for w, i in zip(wf, sel_p)]),
-                                                   dtype=f64), dim=1)  # reference states as the observed population
+                    if w_term['kon'] > 0:
+                        loss = loss + w_term['kon'] * (wv * sink(wts, kon_c / gk, u, Y / gk)).sum()
+                    if prot_weight > 0:
+                        with torch.no_grad():
+                            Cd = 0.5 * (((kon_c[:, :, None, :] - Y[:, None, :, :]) / gk) ** 2).sum(-1)
+                            pi_k = entropic_plan(torch.log(wts.clamp(min=1e-300)), torch.log(u), Cd, blur ** 2)[0]
+                if prot_weight > 0:
+                    # Under the kon plan (fixed), 1/2 |P - Y|^2 in sd units between each simulated cell and the reference
+                    # proteins of the observed cells it is coupled to; cells without reference (nan) unconstrained
+                    Yp = torch.tensor(np.stack([prot_targets(gv(w), tw[w] + 1, i) for w, i in zip(obs, sel)]), dtype=f64)
                     gp = sdp if g.get('gmask') is None else sdp / torch.tensor(g['gmask'][ns:], dtype=f64).clamp(min=1e-12)
-                    loss = loss + prot_weight * sink(wts[fin], P[wf][..., ns:] / gp, up, Yp / gp).sum()
+                    mk = (~torch.isnan(Yp)).to(f64)
+                    yp, xp = torch.nan_to_num(Yp) / gp, P[obs][..., ns:] / gp
+                    # sum_ij pi_ij sum_g m_jg (x_ig - y_jg)^2 / 2, expanded: memory B x N x G
+                    d2 = 0.5 * (((pi_k @ mk) * xp ** 2).sum(dim=(1, 2)) - 2 * (xp * (pi_k @ (mk * yp))).sum(dim=(1, 2))
+                                + (pi_k.sum(dim=1)[..., None] * mk * yp ** 2).sum(dim=(1, 2)))
+                    loss = loss + prot_weight * (wv * d2).sum()
                 if mode == 'sde2' and w_term['mrna'] > 0:  # observed mRNA (same cells)
                     Ym = torch.tensor(np.stack([gv(w)['M_targets'][tw[w] + 1][i][:, ns:] for w, i in zip(obs, sel)]),
                                       dtype=f64)
@@ -793,7 +839,9 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
     horizons = [1]  # geometric curriculum up to the whole time course
     while horizons[-1] < H_max:
         horizons.append(min(H_max, max(horizons[-1] + 1, int(np.ceil(horizons[-1] * horizon_growth)))))
-    starts_of = lambda H: np.zeros(1, int) if first_start_only else np.arange(n_obs - H)  # ranks of the starts
+    from_t0 = [bool(first_start_only)]  # windows from the first observed time only (also the final stage)
+    starts_of = lambda H: np.zeros(1, int) if from_t0[0] else np.arange(n_obs - H)  # ranks of the starts
+    ess_min = [None]  # smallest effective sample size fraction of the branching weights (tracked in the final stage)
 
     def adam(net, rates, prolif=False):
         """Adam on the learned network parameters (lr) and rates / scales (lr_rates); prolif: and on the parameters of
@@ -805,11 +853,12 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
 
     def train(opt, n_ep, prox=None, prolif=False):
         """Horizon curriculum (n_ep steps per horizon), proximal L1 step on theta after each step (prox); prolif: the
-        proliferation MLP learned too, with its anchor (prolif_weight x prolif_anchor())."""
+        proliferation MLP learned too, with its anchor (prolif_weight x prolif_anchor()); final_from_start: then n_ep
+        steps on the whole time course from the first observed time."""
         t_start = time.time()
         peak = [pg['lr'] for pg in opt.param_groups]
-        hs = [H_max] if only_max_horizon else horizons
-        for h, H in enumerate(hs):
+
+        def stage(H, h, label):
             starts = starts_of(H)
             for i in range(int(n_ep)):
                 f = lr_decay ** h * (lr_min_frac + (1 - lr_min_frac) * 0.5 * (1 + np.cos(np.pi * i / max(int(n_ep), 1))))
@@ -826,8 +875,23 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
                 if prox is not None:
                     prox(opt)
             if verb:
-                print(f"[fit_free_running] horizon {H}/{H_max}: loss {float(loss):.4f} "
-                      f"({time.time() - t_start:.0f} s)", flush=True)
+                print(f"[fit_free_running] {label}: loss {float(loss):.4f} ({time.time() - t_start:.0f} s)", flush=True)
+
+        hs = [H_max] if only_max_horizon else horizons
+        for h, H in enumerate(hs):
+            stage(H, h, f"horizon {H}/{H_max}")
+        if final_from_start and not from_t0[0] and n_obs - 1 > H_max:
+            # Windows from the trajectory states never start from the states the model carries: last stage over the
+            # whole time course from the first observed time, as the simulations
+            from_t0[0], ess_min[0] = True, 1.0
+            try:
+                stage(n_obs - 1, len(hs), f"whole time course from the first observed time ({n_obs - 1} intervals, "
+                                          f"backpropagation over {bptt or n_obs - 1})")
+                if verb:
+                    print(f"[fit_free_running] smallest effective sample size of the branching weights: "
+                          f"{ess_min[0]:.2f} of the cells", flush=True)
+            finally:
+                from_t0[0], ess_min[0] = False, None
 
     def null_draws(r):
         """Observed modes and mRNA of each group drawn from the current model, integrated from its initial states
@@ -902,7 +966,7 @@ def fit_free_running(groups, times, ns, theta, basal, d1, eps, scale, mode='sde1
         cut = np.cumsum([len(g['targets'][t]) for t in ts])[:-1]
         perms = {j: r.permutation(int(sum(len(g['targets'][t]) for t in ts))) for j in js}
         out = {}
-        for key in ('targets', 'M_targets', 'wtargets', 'gate_Y'):
+        for key in ('targets', 'M_targets', 'wtargets', 'gate_Y', 'prot_targets'):
             if g.get(key) is None:
                 continue
             A = np.concatenate([g[key][t] for t in ts])

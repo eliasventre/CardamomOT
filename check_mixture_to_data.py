@@ -28,7 +28,7 @@ import sys
 from CardamomOT.run_options import parse_step_options, settings, configure
 import anndata as ad
 from CardamomOT import plot_data_umap_toref, plot_data_distrib, check_stationary
-from CardamomOT.inference.integration import nb_cell_parameters
+from CardamomOT.inference.integration import nb_cell_parameters, load_dispersions, dispersion_factor
 import scipy.sparse
 import os
 from CardamomOT.inputs import depth_factor_used
@@ -123,7 +123,8 @@ def main(argv):
     from CardamomOT.inference.depth_model import nb_numpy_params
     s = (adata.obs['depth_factor'].values.astype(float)[:, None]
          if (depth_factor_used(p) and 'depth_factor' in adata.obs) else 1.0)
-    n_nb, p_nb = nb_numpy_params((k1c + 1e-6) * vect_kon_beta, cc, s, depth_model_used(p))
+    f = dispersion_factor(mixture_parameters, vect_kon_beta, load_dispersions(os.path.join(p, 'cardamomOT')))
+    n_nb, p_nb = nb_numpy_params((k1c + 1e-6) * vect_kon_beta * f, cc * f, s, depth_model_used(p))
     data_beta[1:, :] = np.random.negative_binomial(n_nb[:, ns:].T, p_nb[:, ns:].T)
 
     # Save synthetic data 

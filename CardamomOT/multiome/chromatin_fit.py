@@ -33,6 +33,19 @@ PRIOR_W0 = 10.0  # weight of the speed prior of the refits after the loop (varia
 STATIONARY_DT = 1e9  # length of the rows of the stationary start: open probability sigma(Z) whatever the speed
 
 
+def stationary_open(s, k, tilt):
+    """Open probability (n,) of a population at rest under the input s (n,) and the speed k when its open cells grow at
+    tilt (n,) more than its closed ones: root in [0, 1] of k (s - p) + tilt p (1 - p) = 0 (s at tilt 0), and its
+    derivatives in s and k."""
+    s, t = np.asarray(s, dtype=float), np.asarray(tilt, dtype=float)
+    disc = np.sqrt((k - t) ** 2 + 4.0 * t * k * s)
+    p = np.where(k >= t, 2.0 * k * s / np.maximum((k - t) + disc, 1e-300),
+                 ((t - k) + disc) / (2.0 * np.where(t > 0, t, 1.0)))  # the form without cancellation
+    p = np.clip(p, 0.0, 1.0)
+    den = np.maximum(k - t * (1.0 - 2.0 * p), 1e-300)
+    return p, k / den, (s - p) / den
+
+
 def stationary_start(nodes, dt, src, tgt, w, first):
     """Intervals (nodes, dt, src, tgt, w) plus one row per interval leaving a cell of first (N,) bool (cells at the
     first time of their sample): that cell read at the stationary law of its region under its own proteins (constant
@@ -71,28 +84,79 @@ def speed_prior_centre(times):
     return -0.5 * np.log((t[-1] - t[0]) * np.min(np.diff(t)))
 
 
-def speed_lower_bound(p_open, vect_t, rng, quantile=KMIN_QUANTILE, n_boot=KMIN_BOOT):
-    """Lower bound of the speed of a region from its mean accessibility per time (no selective growth or death):
-    max_j max(log((1 - p_j) / (1 - p_j+1)), log(p_j / p_j+1)) / dt_j over the intervals whose two means of the open
-    probabilities p_open of the cells lie in KMIN_RANGE, lower quantile over bootstraps of the cells of each time."""
+def speed_lower_bound(p_open, vect_t, rng, quantile=KMIN_QUANTILE, n_boot=KMIN_BOOT, rates=None):
+    """Lower bound of the speed of a region from its mean accessibility per time: max_j max(log((1 - p_j) / (1 -
+    p_j+1)), log(p_j / p_j+1)) / dt_j over the intervals whose two means of the open probabilities p_open of the cells
+    lie in KMIN_RANGE, lower quantile over bootstraps of the cells of each time. rates (r_src, r_tgt) (N,): net
+    proliferation rates of the cells over the interval that starts at their time and at their own time (None: no
+    selective growth or death); the means are then those of the population at the middle of each interval, as the
+    marginals of the transport (sources weighted by exp(r_src dt / 2), targets by exp(-r_tgt dt / 2)), so that the
+    growth of the open or closed cells is not read as switching."""
     vect_t = np.asarray(vect_t, dtype=float)
     times = np.sort(np.unique(vect_t))
     if len(times) < 2:
         return 0.0
     dt = np.diff(times)
     idx = [np.flatnonzero(vect_t == t) for t in times]
+
+    def mean(d, r, h):
+        if r is None:
+            return float(p_open[d].mean())
+        e = r[d] * h
+        return float(np.average(p_open[d], weights=np.exp(e - e.max())))
+
+    r_src, r_tgt = (None, None) if rates is None else (np.asarray(rates[0], float), np.asarray(rates[1], float))
     out = np.empty(n_boot)
     for b in range(n_boot):
-        pbar = np.array([p_open[rng.choice(i, len(i))].mean() for i in idx])
-        inside = (pbar > KMIN_RANGE[0]) & (pbar < KMIN_RANGE[1])
-        pc = np.clip(pbar, *KMIN_RANGE)
-        r = np.maximum(np.log((1 - pc[:-1]) / (1 - pc[1:])), np.log(pc[:-1] / pc[1:])) / dt
-        r = np.where(inside[:-1] & inside[1:], r, 0.0)
+        draws = [rng.choice(i, len(i)) for i in idx]
+        src = np.array([mean(d, r_src, dt[j] / 2) for j, d in enumerate(draws[:-1])])
+        tgt = np.array([mean(d, r_tgt, -dt[j] / 2) for j, d in enumerate(draws[1:])])
+        inside = (src > KMIN_RANGE[0]) & (src < KMIN_RANGE[1]) & (tgt > KMIN_RANGE[0]) & (tgt < KMIN_RANGE[1])
+        ps, pt = np.clip(src, *KMIN_RANGE), np.clip(tgt, *KMIN_RANGE)
+        r = np.maximum(np.log((1 - ps) / (1 - pt)), np.log(ps / pt)) / dt
+        r = np.where(inside, r, 0.0)
         out[b] = max(float(r.max()), 0.0)
     return float(np.quantile(out, quantile))
 
 
-def mrna_clock_rho(L0, L1, x, top, bottom, vect_t, w=None, gene=None, varying=None, gate_span=None):
+def _open_posterior(l0, l1, n_iter=200, tol=1e-8):
+    """EM of the open fraction pi of one region in a group of cells from the likelihoods closed / open l0, l1 (n,) of
+    their fragments: (open posteriors (n,), pi)."""
+    pi = 0.5
+    for _ in range(n_iter):
+        pr = pi * l1 / np.maximum(pi * l1 + (1 - pi) * l0, 1e-300)
+        pi_new = float(pr.mean())
+        if abs(pi_new - pi) < tol:
+            break
+        pi = pi_new
+    return pr, pi
+
+
+def _rate_contrast(pr, rates):
+    """Mean net proliferation rate of the open cells of a group minus that of its closed ones, from their open
+    posteriors pr (n,) on the fragments alone (the rates independent of the fragments given the state: E[rate | pr] is
+    linear in pr, of this slope); 0 when pr does not vary."""
+    v = float(np.var(pr))
+    return float(np.mean((pr - pr.mean()) * (rates - rates.mean())) / v) if v > 1e-12 else 0.0
+
+
+def growth_contrast(L0, L1, rates, groups, min_cells=5):
+    """Difference (N, R) of net proliferation rate rates (N,) between the open and closed cells of each region in the
+    group (groups (N,)) of each cell, from the fragments alone (likelihoods closed / open L0, L1 (N, R)); 0 in the
+    groups of fewer than min_cells cells."""
+    L0, L1 = np.asarray(L0, dtype=float), np.asarray(L1, dtype=float)
+    rates, groups = np.asarray(rates, dtype=float), np.asarray(groups)
+    out = np.zeros(L0.shape)
+    for g in np.unique(groups):
+        i = np.flatnonzero(groups == g)
+        if len(i) < min_cells:
+            continue
+        for r in range(L0.shape[1]):
+            out[i, r] = _rate_contrast(_open_posterior(L0[i, r], L1[i, r])[0], rates[i])
+    return out
+
+
+def mrna_clock_rho(L0, L1, x, top, bottom, vect_t, w=None, gene=None, varying=None, gate_span=None, rates=None):
     """mRNA clock of the regions, independent of the trajectories and of d0 (the mRNA, of lifetime 1 / d0, records
     the past of the gate): per time, the open fraction of each region is fitted by EM on the fragments alone
     (likelihoods closed / open L0, L1 (N, R) of the fragments of each cell, never its RNA: the RNA is the regressed
@@ -103,11 +167,18 @@ def mrna_clock_rho(L0, L1, x, top, bottom, vect_t, w=None, gene=None, varying=No
     of the cells in the top basin top (N, R) bool minus those of the bottom basin bottom, gate_span (R,) the gate
     between these basins (default 1) (telegraph gate at equilibrium: contrast = rho K / d0, rho = d0 / (d0 + kbar)).
     w (R,) weights of the regions in the gate of their gene (default 1), gene (R,) their gene (default: each region
-    alone), varying (R,) bool the regions with a variable binary accessibility (default all). Returns rho (R,), NaN
-    where undefined (not varying, no informative time, no span); the speeds follow with d0 (clock_speeds)."""
+    alone), varying (R,) bool the regions with a variable binary accessibility (default all). rates (N,): net
+    proliferation rates of the cells at their time (None: no selective growth or death). In a growing population, the
+    lineage of a sampled cell leaves its state at k_close + lambda - R_1 (open) and k_open + lambda - R_0 (closed),
+    lambda the mean net rate: the clock reads kbar + (2 pi - 1)(R_1 - R_0), pi the open fraction, R_1 - R_0 the
+    difference of net rate between open and closed cells (_rate_contrast); this shift (R,) is averaged over the times
+    with the weights of the slopes. Returns rho (R,), NaN where undefined (not varying, no informative time, no span),
+    and the shift (R,) (0 without rates); the speeds follow with d0 (clock_speeds)."""
     vect_t = np.asarray(vect_t, dtype=float)
     L0, L1 = np.asarray(L0, dtype=float), np.asarray(L1, dtype=float)
     N, R = L0.shape
+    rates = None if rates is None else np.asarray(rates, dtype=float)
+    shift_num = np.zeros(R)
     w = np.ones(R) if w is None else np.asarray(w, dtype=float)
     gene = np.arange(R) if gene is None else np.asarray(gene)
     varying = np.ones(R, bool) if varying is None else np.asarray(varying, bool)
@@ -119,16 +190,12 @@ def mrna_clock_rho(L0, L1, x, top, bottom, vect_t, w=None, gene=None, varying=No
         i = vect_t == t
         if i.sum() < 5:
             continue
-        p, inform = np.zeros((i.sum(), R)), np.zeros(R, bool)
+        p, inform, bias = np.zeros((i.sum(), R)), np.zeros(R, bool), np.zeros(R)
         for r in np.flatnonzero(varying & (span > 0)):
-            pi = 0.5
-            for _ in range(200):  # EM of the open fraction of the time
-                pr = pi * L1[i, r] / np.maximum(pi * L1[i, r] + (1 - pi) * L0[i, r], 1e-300)
-                pi_new = float(pr.mean())
-                if abs(pi_new - pi) < 1e-8:
-                    break
-                pi = pi_new
+            pr, pi = _open_posterior(L0[i, r], L1[i, r])  # EM of the open fraction of the time
             p[:, r], inform[r] = pr, KMIN_RANGE[0] < pi < KMIN_RANGE[1]
+            if rates is not None:
+                bias[r] = (2.0 * pi - 1.0) * _rate_contrast(pr, rates[i])
         for g in np.unique(gene[inform]):
             regs = np.flatnonzero(inform & (gene == g))
             X = np.column_stack([np.ones(i.sum()), p[:, regs]])
@@ -137,17 +204,24 @@ def mrna_clock_rho(L0, L1, x, top, bottom, vect_t, w=None, gene=None, varying=No
             ok = c > 1e-12
             num[regs[ok]] += beta[1:][ok] / c[ok]
             den[regs[ok]] += 1.0 / c[ok]
-    rho = np.full(R, np.nan)
+            shift_num[regs[ok]] += bias[regs[ok]] / c[ok]
+    rho, shift = np.full(R, np.nan), np.zeros(R)
     ok = (den > 0) & varying & (span > 0) & (w > 0) & (gate_span > 0)
     rho[ok] = num[ok] / den[ok] / (w[ok] * span[ok] / gate_span[ok])
-    return rho
+    shift[den > 0] = shift_num[den > 0] / den[den > 0]
+    return rho, shift
 
 
-def clock_speeds(rho, d0, rho_range=(0.01, 0.99)):
+def clock_speeds(rho, d0, rho_range=(0.01, 0.99), shift=None):
     """Speeds (R,) of the mRNA clock rho (R,) (mrna_clock_rho): kbar = d0 (1 / rho - 1) (stationary telegraph gate:
-    rho = d0 / (d0 + kbar)), rho clipped to rho_range, d0 (R,) of the genes of the regions; NaN where rho is."""
-    rho = np.asarray(rho, dtype=float)
-    return np.asarray(d0, dtype=float) * (1.0 / np.clip(rho, *rho_range) - 1.0)
+    rho = d0 / (d0 + kbar)), rho clipped to rho_range, d0 (R,) of the genes of the regions, minus the growth shift
+    (R,) of mrna_clock_rho (None: 0), floored at the slowest speed the clock reads (rho = rho_range[1]); NaN where rho
+    is."""
+    rho, d0 = np.asarray(rho, dtype=float), np.asarray(d0, dtype=float)
+    k = d0 * (1.0 / np.clip(rho, *rho_range) - 1.0)
+    if shift is None:
+        return k
+    return np.maximum(k - np.asarray(shift, dtype=float), d0 * (1.0 / rho_range[1] - 1.0))
 
 
 def readout_likelihoods(post_open, groups):
@@ -227,11 +301,17 @@ class RegionData:
     y (n,) of one peak at a = 1, or y (n, n_r) of the member peaks of a module, their loadings a (n_r,) and eps
     (n_r,), modules.member_p). readout (L0, L1 (N,)
     of the cells, sampler, tgt (n,)): target likelihoods read by the joint mixture (readout_likelihoods) in place of the
-    fragments alone, and their null draws (JointReadoutSampler). Parameters x = (basals (S,), theta+ (G,), theta- (G,),
-    log k)."""
+    fragments alone, and their null draws (JointReadoutSampler). tilt (n,): growth tilt of the rows of the stationary
+    start (dt >= STATIONARY_DT; stationary_open), None or 0: sigma(Z). Parameters x = (basals (S,), theta+ (G,), theta-
+    (G,), log k)."""
 
-    def __init__(self, nodes, dt, p_src, y, q, eps, copies, w, ridge=None, readout=None, a=None):
+    def __init__(self, nodes, dt, p_src, y, q, eps, copies, w, ridge=None, readout=None, a=None, tilt=None):
         self.nodes, self.dt, self.p_src, self.w = nodes, np.asarray(dt, float), np.asarray(p_src, float), w
+        tilt = None if tilt is None else np.asarray(tilt, dtype=float)
+        self.tilted = None if tilt is None else np.flatnonzero((tilt != 0) & (self.dt >= STATIONARY_DT))
+        if self.tilted is not None and not self.tilted.size:
+            self.tilted = None
+        self.tilt = None if self.tilted is None else tilt[self.tilted]
         self.ridge = np.zeros(nodes.shape[2]) if ridge is None else np.asarray(ridge, float)  # 0.5 sum c theta^2
         self.q, self.A = np.asarray(q, float), int(copies)
         self.a = None if a is None else np.asarray(a, float)
@@ -284,6 +364,12 @@ class RegionData:
         W = hat_weights(k, self.dt, self.Q)
         D = np.exp(-k * self.dt)
         p = np.clip(self.p_src * D + (W * s).sum(axis=1), 1e-9, 1 - 1e-9)
+        if self.tilted is not None:  # stationary start with a growth tilt: dp / ds on the first node (constant path)
+            pt, dps, _ = stationary_open(s[self.tilted, 0], k, self.tilt)
+            p[self.tilted] = np.clip(pt, 1e-9, 1 - 1e-9)
+            W = W.copy()
+            W[self.tilted] = 0.0
+            W[self.tilted, 0] = dps
         return s, W, D, p
 
     def objective(self, x, lam, mu, tau, use_ridge=False):
@@ -302,6 +388,8 @@ class RegionData:
         h = 1e-6 * k
         dW = (hat_weights(k + h, self.dt, self.Q) - hat_weights(k - h, self.dt, self.Q)) / (2 * h)
         gk = float(np.sum(g_p * (-self.dt * D * self.p_src + (dW * s).sum(axis=1)))) * k
+        if self.tilted is not None:  # the tilted stationary rows depend on k (dW = 0 and D = 0 there)
+            gk += float(np.sum(g_p[self.tilted] * stationary_open(s[self.tilted, 0], k, self.tilt)[2])) * k
         f = -float(np.sum(self.w * np.log(np.maximum(lik, 1e-300)))) \
             + float(np.sum(lam * (x[S:S + G] + x[S + G:S + 2 * G]))) + (kappa - mu) ** 2 / (2 * tau ** 2)
         grad = np.concatenate([-gb, -gth + lam, gth + lam, [-gk + (kappa - mu) / tau ** 2]])
@@ -533,15 +621,24 @@ def fit_region(d, mu, tau, kmin, kmax, qut_level, rng, own=None, ebic_gamma=0.5,
     return float(b1[0]), th, float(np.exp(kap)), lam, _loglik(d1, x), objs
 
 
-def _region_data(nodes_r, dt, p_src, Ym, q, mem, r, tgt, w, ridge=None, readout=None):
+def _region_data(nodes_r, dt, p_src, Ym, q, mem, r, tgt, w, ridge=None, readout=None, tilt=None):
     """RegionData of module r (Members mem, member fragments Ym (N, P_m) of the cells, captures q (N,)) on the
-    target cells tgt (n,): one peak at a = 1 read as a single region, several through their loadings."""
+    target cells tgt (n,): one peak at a = 1 read as a single region, several through their loadings; tilt (n,) of
+    the stationary rows (RegionData)."""
     cols, a, eps = mem.subset(r)
     if len(cols) == 1 and a[0] == 1.0:
         return RegionData(nodes_r, dt, p_src, np.asarray(Ym)[tgt, cols[0]], q[tgt], eps[0], mem.copies, w, ridge,
-                          readout=readout)
+                          readout=readout, tilt=tilt)
     return RegionData(nodes_r, dt, p_src, np.asarray(Ym)[tgt][:, cols], q[tgt], eps, mem.copies, w, ridge,
-                      readout=readout, a=a)
+                      readout=readout, a=a, tilt=tilt)
+
+
+def _row_tilt(tilt, src, r, dt):
+    """Growth tilt (n,) of the rows of region r: that of the source cell (tilt (N, R)) on the rows of the stationary
+    start, 0 elsewhere; None without tilt."""
+    if tilt is None:
+        return None
+    return np.where(np.asarray(dt, dtype=float) >= STATIONARY_DT, np.asarray(tilt, dtype=float)[src, r], 0.0)
 
 
 def _region_readout(readout, post_open, r, tgt):
@@ -558,7 +655,7 @@ def fit_chromatin_network(nodes, dt, src, tgt, w, post_open, Ym, q, mem, vect_t,
                           tie=0.8, min_intensity=1e-2, self_reg=True,
                           debias=False, debias_steps=3, debias_joint=True,
                           ordered=False, spec_c=None, no_regulators=None, mu_r=None, readout=None, prior=None,
-                          max_regulators=None):
+                          max_regulators=None, rates=None, tilt=None):
     """
     Chromatin network of the binary regions regions (indices) from the trajectory intervals or pairs of the plans:
     proteins at the nodes nodes (n, Q + 1, G_tot) (source state, bridge, end state), lengths dt (n,), real source and
@@ -578,7 +675,9 @@ def fit_chromatin_network(nodes, dt, src, tgt, w, post_open, Ym, q, mem, vect_t,
     fit_region (n = the
     real target cells); readout (L0, L1 (N, R), samplers (R,)): target likelihoods of the joint mixture
     (readout_likelihoods) in place of the fragments alone, with the samplers of their null draws (JointReadoutSampler);
-    prior (G, R): weights of ref_network_chrom after prior_network_pen (fit_region), None: none. Returns a dict: basal_c (R,), inter_c
+    prior (G, R): weights of ref_network_chrom after prior_network_pen (fit_region), None: none; rates (r_src, r_tgt)
+    (N,): net proliferation rates of the cells (speed_lower_bound), None: none; tilt (N, R): growth tilt of the
+    stationary start of each cell and region (stationary_open), None: none. Returns a dict: basal_c (R,), inter_c
     (G_tot, R), kbar, kbar_min, lam, loglik (R,), fitted (R,) bool (NaN / False elsewhere).
     """
     R, G = mem.n_regions, nodes.shape[2]
@@ -606,11 +705,11 @@ def fit_chromatin_network(nodes, dt, src, tgt, w, post_open, Ym, q, mem, vect_t,
             if verb:
                 print(f"[chromatin] region {r}: no variability, no regulators, basal {b:.0f}, kbar {k:.3g} (mean)")
             continue
-        kmin = speed_lower_bound(post_open[:, r], vect_t, rng)
+        kmin = speed_lower_bound(post_open[:, r], vect_t, rng, rates=rates)
         nodes_r = chrom_features(nodes, r, spec_c)  # inputs of the regulators of the region (its family)
         ridge = (nodes_r.reshape(-1, G).std(axis=0) / (2.0 * np.log((1.0 - e_r) / e_r))) ** 2
         d = _region_data(nodes_r, dt, post_open[src, r], Ym, q, mem, r, tgt, w, ridge,
-                         readout=_region_readout(readout, post_open, r, tgt))
+                         readout=_region_readout(readout, post_open, r, tgt), tilt=_row_tilt(tilt, src, r, dt))
         own_r = None if own is None else np.atleast_1d(np.asarray(own[r], dtype=int))
         k_r = None if kbar_fixed is None else kbar_fixed[r]
         args = (d, mu if mu_r is None or not np.isfinite(mu_r[r]) else float(mu_r[r]), tau, kmin, kmax, qut_level, rng,
@@ -639,14 +738,14 @@ def fit_chromatin_network(nodes, dt, src, tgt, w, post_open, Ym, q, mem, vect_t,
 
 def refit_chromatin_network(net, nodes, dt, src, tgt, w, post_open, Ym, q, mem, network_ridge=20.0,
                             refine_max_bound=3.0, prior_weight=PRIOR_W0, verb=True, readout=None, fix_speed=False,
-                            own=None):
+                            own=None, tilt=None):
     """Chromatin network net refitted on the intervals (nodes, dt, src, tgt, w, as fit_chromatin_network), as the final
     refit of the GRN: on its support only (signs kept, |theta| <= refine_max_bound |theta of net|), no L1 nor pruning,
     the ridge of network_ridge, the anchor held: the self-regulation (own (R,), columns of the genes of each region) when
     in the support, with the speed of net, else the basal when the region has regulators (free otherwise), the speed
     under a log-normal prior centred on that of net (variance tau0^2 / prior_weight). Regions without variability
-    (net['flat']) and regions not fitted are kept; readout as fit_chromatin_network; fix_speed: the speeds of net kept.
-    Returns a copy of net."""
+    (net['flat']) and regions not fitted are kept; readout, tilt as fit_chromatin_network; fix_speed: the speeds of
+    net kept. Returns a copy of net."""
     out = {k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v) for k, v in net.items()}
     G = nodes.shape[2]
     e_r = 1.0 / max(float(network_ridge), 2.0 + 1e-12)
@@ -663,7 +762,7 @@ def refit_chromatin_network(net, nodes, dt, src, tgt, w, post_open, Ym, q, mem, 
         nodes_r = chrom_features(nodes, r, spec_c)
         ridge = (nodes_r.reshape(-1, G).std(axis=0) / (2.0 * np.log((1.0 - e_r) / e_r))) ** 2
         d = _region_data(nodes_r, dt, post_open[src, r], Ym, q, mem, r, tgt, w, ridge,
-                         readout=_region_readout(readout, post_open, r, tgt))
+                         readout=_region_readout(readout, post_open, r, tgt), tilt=_row_tilt(tilt, src, r, dt))
         sup = th0 != 0
         x, _ = _fit(d, 0.0, np.log(k0), tau, kmin, kmax_r, d.pack(b0, th0, np.log(k0)), sup, ridge=True,
                     cap=refine_max_bound * th0, fixed=None if h is None else {h: th0[h]},
@@ -677,10 +776,11 @@ def refit_chromatin_network(net, nodes, dt, src, tgt, w, post_open, Ym, q, mem, 
     return out
 
 
-def initial_chromatin(post_open, vect_t, regions, G, seed=0, spec_c=None, kbar0=None):
+def initial_chromatin(post_open, vect_t, regions, G, seed=0, spec_c=None, kbar0=None, rates=None):
     """Chromatin network before any fit (dict as fit_chromatin_network, with initial = True): theta = 0, basal from the
-    mean accessibility, kbar = max(kbar0 (R,), kbar_min) (kbar0 NaN or None: exp(mu0)) for the regions regions
-    (indices), so that the chromatin term of the transport only favours the persistence of the accessibility."""
+    mean accessibility, kbar = max(kbar0 (R,), kbar_min) (kbar0 NaN or None: exp(mu0); rates of speed_lower_bound) for
+    the regions regions (indices), so that the chromatin term of the transport only favours the persistence of the
+    accessibility."""
     R = post_open.shape[1]
     rng = np.random.default_rng(seed)
     mu = speed_prior_centre(vect_t)
@@ -688,7 +788,7 @@ def initial_chromatin(post_open, vect_t, regions, G, seed=0, spec_c=None, kbar0=
                kbar_min=np.full(R, np.nan), lam=np.full(R, np.nan), loglik=np.full(R, np.nan),
                fitted=np.zeros(R, bool), mu=mu, tau=SPEED_TAU0, initial=True, spec_c=spec_c)
     for r in regions:
-        kmin = speed_lower_bound(post_open[:, r], vect_t, rng)
+        kmin = speed_lower_bound(post_open[:, r], vect_t, rng, rates=rates)
         out['basal_c'][r] = logit(np.clip(np.mean(post_open[:, r]), 1e-3, 1 - 1e-3))
         k0 = np.exp(mu) if kbar0 is None or not np.isfinite(kbar0[r]) else float(kbar0[r])
         out['kbar'][r], out['kbar_min'][r], out['fitted'][r] = max(k0, kmin), kmin, True

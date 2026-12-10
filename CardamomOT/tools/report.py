@@ -42,6 +42,8 @@ INH_COLOR = '#E74C3C'
 REG_COLOR = '#4C9BE8'
 STIM_COLOR = '#F39C12'
 TGT_COLOR = '#A569BD'
+IDENT_Z = 3.0  # uncertain regulation: |theta| / standard error of the network fit below (weak evidence)
+IDENT_CORR = -0.7  # or estimate correlated below with another candidate regulator of the same target (substitute)
 LABEL_KEY = 'cell_type'
 LABEL_PRED = predicted_key(LABEL_KEY)  # out-of-fold predicted labels of the observed cells
 
@@ -281,8 +283,29 @@ def _mutual_top(M, k):
     return out & inc & (A > 0)
 
 
-def _regulator_subgraph(matrix, gene_names, gene, top_targets=10, keep=None, incoming=False):
-    """Star of `gene`: its targets (or its regulators if incoming) among the edges allowed by keep."""
+def _uncertain_edges(ident, c=0):
+    """Uncertain regulations of network condition c (edge_identifiability.npz, Fisher information of the network fit):
+    z = |theta| / standard error below IDENT_Z (weak evidence), or a substitute: another candidate regulator of the same
+    target whose estimate is correlated below IDENT_CORR with it (the data tell the two apart badly). Returns (flag,
+    z, substitute index (-1: none), its correlation), each (G, G) [regulator, target]."""
+    c = min(int(c), ident['z'].shape[0] - 1)
+    z, corr = ident['z'][c], ident['corr'][c]  # corr [target, regulator, regulator]
+    G = z.shape[0]
+    sub, sub_c = np.full((G, G), -1), np.full((G, G), np.nan)
+    for j in range(G):
+        cj = np.array(corr[j], dtype=float)
+        np.fill_diagonal(cj, np.nan)
+        for i in range(G):
+            if np.isfinite(cj[i]).any():
+                k = int(np.nanargmin(cj[i]))
+                sub[i, j], sub_c[i, j] = k, cj[i, k]
+    flag = (np.nan_to_num(z, nan=np.inf) < IDENT_Z) | (np.nan_to_num(sub_c, nan=0.0) < IDENT_CORR)
+    return flag, z, sub, sub_c
+
+
+def _regulator_subgraph(matrix, gene_names, gene, top_targets=10, keep=None, incoming=False, uncertain=None):
+    """Star of `gene`: its targets (or its regulators if incoming) among the edges allowed by keep; uncertain (G, G)
+    [regulator, target]: uncertain regulations (_uncertain_edges), marked on the edges."""
     idx = gene_names.index(gene)
     w = matrix[:, idx] if incoming else matrix[idx, :]
     if keep is not None:
@@ -293,7 +316,9 @@ def _regulator_subgraph(matrix, gene_names, gene, top_targets=10, keep=None, inc
     G = nx.DiGraph()
     G.add_node(gene)
     for other in top_idx:
-        G.add_edge(*((other, gene) if incoming else (gene, other)), weight=float(series[other]))
+        u, v = (other, gene) if incoming else (gene, other)
+        unc = False if uncertain is None else bool(uncertain[gene_names.index(u), gene_names.index(v)])
+        G.add_edge(u, v, weight=float(series[other]), uncertain=unc)
     return G
 
 
@@ -323,17 +348,21 @@ def _draw_regulator_subgraph(ax, G, gene, max_intensity, center_color, title, hi
                            edgecolors='#999999', linewidths=0.4)
     nx.draw_networkx_labels(G, pos, font_size=6 * max(scale, 0.85), ax=ax)
 
-    e_pos = [(u, v) for u, v, d in G.edges(data=True) if d['weight'] > 0]
-    e_neg = [(u, v) for u, v, d in G.edges(data=True) if d['weight'] < 0]
-    width = lambda el: [(0.4 + 3.0 * abs(G[u][v]['weight']) / max_intensity) * scale for u, v in el]
-    if e_pos:
-        nx.draw_networkx_edges(G, pos, edgelist=e_pos, edge_color=ACT_COLOR, width=width(e_pos),
-                               arrows=True, arrowsize=9 * scale, connectionstyle='arc3,rad=0.1',
-                               min_target_margin=12 * scale, ax=ax)
-    if e_neg:
-        nx.draw_networkx_edges(G, pos, edgelist=e_neg, edge_color=INH_COLOR, width=width(e_neg),
-                               arrows=True, arrowstyle='-[,widthB=0.8,lengthB=0.0',
-                               connectionstyle='arc3,rad=0.1', min_target_margin=12 * scale, ax=ax)
+    # Width ∝ importance; uncertain regulations dashed, at least 1.2 wide so that the dashes show
+    width = lambda el, w0: [max(0.4 + 3.0 * abs(G[u][v]['weight']) / max_intensity, w0) * scale for u, v in el]
+    for unc, style in ((False, 'solid'), (True, (0, (4, 2)))):
+        e_pos = [(u, v) for u, v, d in G.edges(data=True) if d['weight'] > 0 and d.get('uncertain', False) == unc]
+        e_neg = [(u, v) for u, v, d in G.edges(data=True) if d['weight'] < 0 and d.get('uncertain', False) == unc]
+        if e_pos:
+            nx.draw_networkx_edges(G, pos, edgelist=e_pos, edge_color=ACT_COLOR, width=width(e_pos, 1.2 * unc),
+                                   style=style,
+                                   arrows=True, arrowsize=9 * scale, connectionstyle='arc3,rad=0.1',
+                                   min_target_margin=12 * scale, ax=ax)
+        if e_neg:
+            nx.draw_networkx_edges(G, pos, edgelist=e_neg, edge_color=INH_COLOR, width=width(e_neg, 1.2 * unc),
+                                   style=style,
+                                   arrows=True, arrowstyle='-[,widthB=0.8,lengthB=0.0',
+                                   connectionstyle='arc3,rad=0.1', min_target_margin=12 * scale, ax=ax)
     ax.margins(0.18)
     ax.set_title(title, fontsize=8 * scale, fontweight='bold')
     ax.axis('off')
@@ -418,7 +447,10 @@ class _ReportData:
         if missing:
             raise FileNotFoundError(f"Missing check_sim_to_data outputs with tag '{tag}' for: {missing}. "
                                     f"Run check_sim_to_data.py with the same --stimulus/--prior.")
+        # Proteins of the trajectories (fit_network), unitary reference of the refine SDE and of the simulations (same
+        # states, None when the refine used the trajectory proteins) and simulated proteins
         self.prot = {'Trajectories': _read(os.path.join(cdir, f'adata_prot_traj_{tag}.h5ad')),
+                     'Unitary': _read(os.path.join(cdir, f'adata_prot_ref_{tag}.h5ad')),
                      'Simulation': _read(os.path.join(cdir, f'adata_prot_simul_{tag}.h5ad'))}
 
         self.beta_states = self.stages['NB mixture']  # one row per trajectory state (dynamics)
@@ -427,6 +459,13 @@ class _ReportData:
         self.mix_a, self.mix_transit = (np.load(os.path.join(cdir, f)) if os.path.exists(os.path.join(cdir, f)) else None
                                         for f in ('mixture_parameters.npy', 'mixture_transit_nodes.npy'))
         self.sim_prolif = bool(self.stages['Simulation'].uns.get('proliferation', False))
+        # Individual information of the genes (infer_mixture) and the information prior of the regulators it sets
+        from ..inference.mixture import REGULATOR_INFORMATION_FILE
+        from ..run_options import settings, StepOptions
+        info_path = os.path.join(cdir, REGULATOR_INFORMATION_FILE)
+        self.reg_info = pd.read_csv(info_path).set_index('gene') if os.path.exists(info_path) else None
+        cfg = settings(StepOptions(p=str(p).rstrip('/') + '/'))
+        self.info_penalty, self.info_ref = bool(cfg.regulator_information_penalty), float(cfg.regulator_information_ref)
 
         # Perturbations listed in KO_OV_Stim_simulate.txt: (label, description, adata or None)
         self.perturbations, self.perturbed_genes = [], set()
@@ -661,7 +700,7 @@ class _ReportData:
             red = Embedder(self.emb_method, seed=42).fit(_preprocess(stages['Data'].X[sub['Data']], self.norm, self.log))
             umap = {k: (red.embedding_ if k == 'Data' else
                         red.transform(_preprocess(A.X[sub[k]], self.norm, self.log))) for k, A in stages.items()}
-            prot = {k: _restrict(self.prot.get(k), samples) for k in ('Trajectories', 'Simulation')}
+            prot = {k: _restrict(self.prot.get(k), samples) for k in ('Trajectories', 'Unitary', 'Simulation')}
             Pt, prot_red, prot_sub = prot['Trajectories'], None, None
             if Pt is not None and Pt.n_obs and prot['Simulation'] is not None and prot['Simulation'].n_obs:
                 prot_sub = self._subsample(Pt)
@@ -1374,7 +1413,9 @@ def _model_checks_page(pdf, R, samples=None, label=''):
     _page_title(fig, f'1. Generative model — quantitative checks{label}',
                 ('' if samples is None else f"Samples {', '.join(samples)}. ")
                 + 'Reference = RNA of the trajectories (states drawn at each time among the observed cells: the observed '
-                + 'composition); simulation ' + ('with' if R.sim_prolif else 'without') + ' proliferation.')
+                + 'composition); simulation ' + ('with' if R.sim_prolif else 'without') + ' proliferation. '
+                + 'E: proteins of the trajectories (mRNA bridges), reference of the simulations (modes, when used) and '
+                + 'simulated proteins, on the embedding of the trajectory proteins.')
     gs = gridspec.GridSpec(2, 3, figure=fig, left=0.06, right=0.97, top=0.88, bottom=0.12, hspace=0.45, wspace=0.3)
     if R.has_ct:
         prop = pd.DataFrame(_with_predicted({k: _proportions(stages[k], R.categories) for k in names},
@@ -1422,13 +1463,20 @@ def _model_checks_page(pdf, R, samples=None, label=''):
     # Proteins: embedding learned once on the trajectories of these cells, simulation projected
     Pt, Ps, red = V['prot'].get('Trajectories'), V['prot'].get('Simulation'), V['prot_red']
     if red is not None and Pt is not None and Ps is not None:
-        sub_gs = gs[1, 2].subgridspec(1, 2, wspace=0.05)
         it, is_ = V['prot_sub'], R._subsample(Ps)
-        emb_s = red.transform(_dense(Ps.X[is_]).astype(float))
-        tt, ts = R.times(Pt, it), R.times(Ps, is_)
-        lo, hi = min(tt.min(), ts.min()), max(tt.max(), ts.max())
-        ax = fig.add_subplot(sub_gs[0, 0]); _umap_time(ax, red.embedding_, tt, lo, hi, 'Proteins — traj.'); _panel_label(ax, 'E', -0.15)
-        _umap_time(fig.add_subplot(sub_gs[0, 1]), emb_s, ts, lo, hi, 'Proteins — sim.')
+        # Unitary reference proteins: same states as the trajectories, same subsample
+        Pu = V['prot'].get('Unitary')
+        Pu = Pu if Pu is not None and Pu.n_obs == Pt.n_obs else None
+        panels = [(red.embedding_, R.times(Pt, it), 'Prot. — traj.')]
+        if Pu is not None:
+            panels.append((red.transform(_dense(Pu.X[it]).astype(float)), R.times(Pu, it), 'Prot. — ref.'))
+        panels.append((red.transform(_dense(Ps.X[is_]).astype(float)), R.times(Ps, is_), 'Prot. — sim.'))
+        lo, hi = min(t.min() for _, t, _ in panels), max(t.max() for _, t, _ in panels)
+        sub_gs = gs[1, 2].subgridspec(1, len(panels), wspace=0.05)
+        for j, (emb, tj, title) in enumerate(panels):
+            ax = fig.add_subplot(sub_gs[0, j]); _umap_time(ax, emb, tj, lo, hi, title)
+            if j == 0:
+                _panel_label(ax, 'E', -0.15)
     if R.has_ct:
         _celltype_legend(fig, R.color_map, y=0.01)
     pdf.savefig(fig); plt.close(fig)
@@ -1859,8 +1907,9 @@ def _integration_page(pdf, R, rep, sample_key='dataset_id'):
     pdf.savefig(fig); plt.close(fig)
 
 
-def _grn_pages(pdf, R, matrix, ns, show_stim, top_n=20, top_targets=10, label=''):
-    # label: network condition shown in the titles ('' = common network)
+def _grn_pages(pdf, R, matrix, ns, show_stim, top_n=20, top_targets=10, label='', ident=None):
+    # label: network condition shown in the titles ('' = common network); ident: _uncertain_edges of the condition (None:
+    # edge_identifiability.npz missing)
     G_tot = matrix.shape[0]
     stim_names = ['Stimulus'] if ns == 1 else [f'Stimulus {s + 1}' for s in range(ns)]
     names = stim_names + R.genes
@@ -1895,9 +1944,11 @@ def _grn_pages(pdf, R, matrix, ns, show_stim, top_n=20, top_targets=10, label=''
     _panel_label(ax, 'B', -0.25)
 
     # Tables: activation / inhibition balance of the top regulators (outgoing) and regulated genes (incoming, from genes)
-    def power_table(ax, rows, head, title):
-        tab = ax.table(cellText=rows, colLabels=['#', head, 'Σ imp.', 'act.', 'inh.'],
-                       loc='upper center', cellLoc='center', colWidths=[0.1, 0.34, 0.2, 0.16, 0.16])
+    def power_table(ax, rows, head, title, info=False):
+        cols, widths = ['#', head, 'Σ imp.', 'act.', 'inh.'], [0.1, 0.34, 0.2, 0.16, 0.16]
+        if info:  # information of the regulators (regulator_information.csv)
+            cols, widths = cols + ['info'], [0.09, 0.3, 0.17, 0.12, 0.12, 0.17]
+        tab = ax.table(cellText=rows, colLabels=cols, loc='upper center', cellLoc='center', colWidths=widths)
         tab.auto_set_font_size(False); tab.set_fontsize(6.5); tab.scale(1, 1.05)
         for (r, c), cell in tab.get_celld().items():
             cell.set_linewidth(0.3)
@@ -1906,11 +1957,27 @@ def _grn_pages(pdf, R, matrix, ns, show_stim, top_n=20, top_targets=10, label=''
         ax.set_title(title, fontsize=9.5, fontweight='bold')
 
     counts = lambda w: [f'{np.abs(w).sum():.2f}', f'{(w > 0).sum()}', f'{(w < 0).sum()}']
-    rows = [[f'{r + 1}', g_names[i], *counts(np.delete(M[genes_idx[i]], genes_idx[i]))] for r, i in enumerate(top_out)]
+    info = R.reg_info is not None
+
+    def info_cell(gene):
+        if gene not in R.reg_info.index:
+            return '—'
+        v = float(R.reg_info.loc[gene, 'information'])
+        return f'{v:.2f}' + ('*' if R.info_penalty and v < R.info_ref else '')
+    rows = [[f'{r + 1}', g_names[i], *counts(np.delete(M[genes_idx[i]], genes_idx[i]))]
+            + ([info_cell(g_names[i])] if info else []) for r, i in enumerate(top_out)]
     if show_stim:
-        rows += [['★', stim_names[s], *counts(M[s, ns:])] for s in range(ns)]
+        rows += [['★', stim_names[s], *counts(M[s, ns:])] + (['—'] if info else []) for s in range(ns)]
     ax = fig.add_subplot(gs[0, 2]); ax.axis('off'); _panel_label(ax, 'C', -0.05, 1.0)
-    power_table(ax, rows, 'Regulator', f'Top {top_n} regulators')
+    power_table(ax, rows, 'Regulator', f'Top {top_n} regulators', info=info)
+    if info:
+        note = ("info: information of the counts of the regulator on its level beyond the weights of its mixture group "
+                "(0: they only inform the group proportions, 1: they set the level of each cell), credited toward 1 "
+                "as the groups become pure (regulator_information.csv). "
+                + (f"*: outgoing edges penalised by the information prior (factor info / {R.info_ref:g})."
+                   if R.info_penalty else "Information prior off (regulator_information_penalty = False)."))
+        ax.text(0.0, 0.02, '\n'.join(textwrap.wrap(note, 52)), transform=ax.transAxes, fontsize=6.3, color='#555555',
+                va='bottom', ha='left')
     rows = [[f'{r + 1}', g_names[i], *counts(np.delete(M[ns:, genes_idx[i]], genes_idx[i] - ns))]
             for r, i in enumerate(top_in)]
     ax = fig.add_subplot(gs[0, 3]); ax.axis('off'); _panel_label(ax, 'D', -0.05, 1.0)
@@ -1926,7 +1993,10 @@ def _grn_pages(pdf, R, matrix, ns, show_stim, top_n=20, top_targets=10, label=''
     rule = (f'Edges shown only if among the {top_targets} most important targets of the regulator AND the '
             f'{top_targets} most important regulators of the target; edge width ∝ importance (share of the deviance of '
             'the target explained by its regulators, split in proportion to |theta|; global scale). Perturbed genes '
-            '(KO/OV) are highlighted in beige.')
+            '(KO/OV) are highlighted in beige.'
+            + (f' Dashed: uncertain regulation (|theta| / standard error < {IDENT_Z:g} in the network fit, or a substitute '
+               f'regulator of the same target with an estimate correlated below {IDENT_CORR:g}).' if ident is not None
+               else ''))
 
     def star_pages(panels, title, incoming, center_label, center_color):
         # Small subgraphs, 4 x 6 per page (top 20 + stimuli on one page)
@@ -1939,15 +2009,18 @@ def _grn_pages(pdf, R, matrix, ns, show_stim, top_n=20, top_targets=10, label=''
                                    wspace=0.05)
             for k, (i, col, sub_title) in enumerate(chunk):
                 ax = fig.add_subplot(gs[k // n_c, k % n_c])
-                G = _regulator_subgraph(M, names, names[i], top_targets, keep, incoming)
+                G = _regulator_subgraph(M, names, names[i], top_targets, keep, incoming,
+                                        uncertain=None if ident is None else ident[0])
                 _draw_regulator_subgraph(ax, G, names[i], max_intensity, col, sub_title, highlight=perturbed,
                                          empty='no major incoming edge' if incoming else 'no major outgoing edge',
                                          scale=0.7)
             fig.legend(handles=[Line2D([0], [0], color=ACT_COLOR, lw=2, label='Activation'),
                                 Line2D([0], [0], color=INH_COLOR, lw=2, label='Inhibition'),
                                 mpatches.Patch(color=center_color, label=center_label)]
-                       + ([mpatches.Patch(color=STIM_COLOR, label='Stimulus')] if show_stim else []),
-                       loc='lower center', ncol=4, frameon=False, fontsize=8)
+                       + ([mpatches.Patch(color=STIM_COLOR, label='Stimulus')] if show_stim else [])
+                       + ([Line2D([0], [0], color='#777777', lw=1.5, ls='--', label='Uncertain regulation')]
+                          if ident is not None else []),
+                       loc='lower center', ncol=5, frameon=False, fontsize=8)
             pdf.savefig(fig); plt.close(fig)
 
     # Top regulators (stimulus first if shown) and their main targets
@@ -1959,6 +2032,54 @@ def _grn_pages(pdf, R, matrix, ns, show_stim, top_n=20, top_targets=10, label=''
     panels = [(genes_idx[i], TGT_COLOR, f'#{r + 1} {g_names[i]}') for r, i in enumerate(top_in)]
     star_pages(panels, f'2. Gene regulatory network{label} — top regulated genes and their main regulators', True,
                'Top regulated gene', TGT_COLOR)
+    if ident is not None:
+        _uncertain_pages(pdf, matrix, names, ns, show_stim, ident, label)
+
+
+def _uncertain_pages(pdf, matrix, names, ns, show_stim, ident, label, per_page=34):
+    """Table of the uncertain regulations of the network shown (self-regulations included), by decreasing importance:
+    importance, z = |theta| / standard error of the network fit, reason, most anti-correlated other candidate regulator
+    of the same target (substitute)."""
+    flag, z, sub, sub_c = ident
+    G_tot = matrix.shape[0]
+    edges = [(i, j) for i in range(G_tot) for j in range(ns, G_tot)
+             if matrix[i, j] != 0 and (show_stim or i >= ns)]
+    unc = sorted([(i, j) for i, j in edges if flag[i, j]], key=lambda e: -abs(matrix[e]))
+    n_self = sum(1 for i, j in unc if i == j)
+    subtitle = (f"Fisher information of the network fit at its optimum, basals profiled out (local identifiability, Guan "
+                f"et al. 2026, Thm 6). Uncertain: |theta| / s.e. < {IDENT_Z:g}, or a substitute regulator of the same "
+                f"target (estimates correlated < {IDENT_CORR:g}). {len(unc)} of {len(edges)} uncertain, {n_self} "
+                f"self-regulations (table only).")
+    if not unc:
+        fig = plt.figure(figsize=A4_LANDSCAPE)
+        _page_title(fig, f'2. Gene regulatory network{label} — uncertain regulations', subtitle)
+        fig.text(0.5, 0.5, 'No uncertain regulation', ha='center', va='center', fontsize=12, color='gray')
+        pdf.savefig(fig); plt.close(fig)
+        return
+    for start in range(0, len(unc), per_page):
+        chunk = unc[start:start + per_page]
+        rows = []
+        for i, j in chunk:
+            weak = np.isfinite(z[i, j]) and z[i, j] < IDENT_Z
+            subst = np.isfinite(sub_c[i, j]) and sub_c[i, j] < IDENT_CORR
+            reason = ' + '.join(r for r, ok in (('weak evidence', weak), ('substitute', subst)) if ok)
+            s_name = names[sub[i, j]] if sub[i, j] >= 0 else '—'
+            s_txt = f'{s_name} ({sub_c[i, j]:.2f})' if sub[i, j] >= 0 else '—'
+            rows.append([names[i], names[j], 'self' if i == j else ('act.' if matrix[i, j] > 0 else 'inh.'),
+                         f'{abs(matrix[i, j]):.3f}', f'{z[i, j]:.1f}' if np.isfinite(z[i, j]) else '—', reason, s_txt])
+        fig = plt.figure(figsize=A4_LANDSCAPE)
+        _page_title(fig, f'2. Gene regulatory network{label} — uncertain regulations'
+                    + (f' ({start // per_page + 1})' if len(unc) > per_page else ''), subtitle)
+        ax = fig.add_axes([0.04, 0.04, 0.92, 0.8]); ax.axis('off')
+        tab = ax.table(cellText=rows, colLabels=['Regulator', 'Target', 'Sign', 'Importance', 'z', 'Reason',
+                                                 'Most anti-correlated regulator (corr.)'],
+                       loc='upper center', cellLoc='center', colWidths=[0.15, 0.15, 0.07, 0.1, 0.07, 0.2, 0.26])
+        tab.auto_set_font_size(False); tab.set_fontsize(7); tab.scale(1, 1.1)
+        for (r, c), cell in tab.get_celld().items():
+            cell.set_linewidth(0.3)
+            if r == 0:
+                cell.set_facecolor('#E8EEF7'); cell.set_text_props(fontweight='bold')
+        pdf.savefig(fig); plt.close(fig)
 
 
 def _edge_vectors(nets, ns, show_stim):
@@ -3551,6 +3672,11 @@ def generate_report(p, split, stim, prior, perturbations=(), out_path=None,
         cond_networks = {f' — sample {k}': inter[k] for k in range(inter.shape[0])}
     matrix = next(iter(cond_networks.values()))
     ns = matrix.shape[0] - len(R.genes)
+    # Local identifiability of the regulations of the network fit (uncertain regulations), if saved
+    ident_path = os.path.join(p, 'cardamomOT', 'edge_identifiability.npz')
+    ident_all = dict(np.load(ident_path)) if os.path.exists(ident_path) else None
+    if ident_all is not None and ident_all['z'].shape[-1] != matrix.shape[0]:
+        ident_all = None  # another gene set: not shown
     show_stim = stim >= 0.5
     info = dict(n_stimuli=ns, show_stim=show_stim)
     status = [(l, d, A is not None) for l, d, A in R.perturbations]
@@ -3610,9 +3736,10 @@ def generate_report(p, split, stim, prior, perturbations=(), out_path=None,
                              lambda: _identity_page(pdf, R, pd.read_csv(idt_path)), None))
         if os.path.exists(rep_path):
             sections.append(('1. Sample integration', lambda: _integration_page(pdf, R, pd.read_csv(rep_path)), None))
-        for label, mat in cond_networks.items():
-            sections.append((f'2. Gene regulatory network{label}', lambda label=label, mat=mat: _grn_pages(
-                pdf, R, mat, ns, show_stim, top_regulators, top_targets, label=label), None))
+        for k_c, (label, mat) in enumerate(cond_networks.items()):
+            ident_c = None if ident_all is None else _uncertain_edges(ident_all, k_c)
+            sections.append((f'2. Gene regulatory network{label}', lambda label=label, mat=mat, ident_c=ident_c: _grn_pages(
+                pdf, R, mat, ns, show_stim, top_regulators, top_targets, label=label, ident=ident_c), None))
         if len(cond_networks) > 1:
             sections.append(('2. Similarity between network conditions',
                              lambda: _network_similarity_page(pdf, R, cond_networks, ns, show_stim), None))

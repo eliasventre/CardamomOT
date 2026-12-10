@@ -18,6 +18,20 @@ projected, mode by mode (level by level for more than two levels), on the mixtur
 reference parameters. Data/data_{full,train,test}.h5ad are then rewritten with projected counts in X and the raw
 counts in layers['counts_raw'] (a rerun always restarts from the raw counts); without projection they are restored.
 Genes listed for a sample in Data/KO_OV_inference.txt are never projected for that sample.
+
+With mixture_weights_by_cell_type (default), the whole fit of each gene (initialization, grid, dispersion per mode) has
+mode weights per (time, cell type), pulled towards those of the type by mixture_type_min_cells cells: proba_init and the
+basins use the weights of the cell's type, pi_init keeps the masses per time (mean over the cells).
+
+cardamomOT/regulator_information.csv: per gene, the raw information of its counts on its level beyond the weights of
+its group (1 - mean entropy of the posteriors / mean entropy of the group weights), the purity of these weights and the
+information used, credited smoothly toward 1 as purity -> 1 (mixture.regulator_information), shown in the report; the
+network fits compute the same information from proba_init (information prior of the regulators,
+regulator_information_penalty).
+
+With mixture_dispersion_per_mode (shared mixtures), cardamomOT/mixture_dispersions.npy holds the NB rates of the levels
+of each gene (M, G) (constant for the genes kept with a shared rate; mixture_parameters.npy keeps the rate of the high
+mode, hence the means of the modes); the file is removed without the option.
 """
 
 import sys
@@ -30,6 +44,8 @@ from CardamomOT.inputs import input_dir
 import anndata as ad
 from CardamomOT.run_options import parse_step_options, settings, configure
 from CardamomOT.config import inference_schedule
+from CardamomOT.inference.integration import save_dispersions
+from CardamomOT.inference.mixture import save_regulator_information
 import os
 import pickle
 
@@ -195,10 +211,22 @@ def main(argv):
     np.save(os.path.join(out_dir, 'weights'),            model.weights)
     np.save(os.path.join(out_dir, 'mixture_parameters'), model.a)
     np.save(os.path.join(out_dir, 'mixture_transit_nodes'), model.transit_nodes)  # transition levels per interval (0: none)
-    # Depth settings of the fit: every later step uses them (the NB parameters depend on them)
+    save_dispersions(out_dir, model.c_levels)  # rates per level (mixture_dispersion_per_mode), removed otherwise
+    # Individual information of the counts of each gene beyond its group weights (information prior, report)
+    ns = model.n_stimuli
+    save_regulator_information(out_dir, list(adata.var_names), model.regulator_info[ns:], model.regulator_info_raw[ns:],
+                               model.regulator_purity[ns:])
+    if verb:
+        low = np.flatnonzero(model.regulator_info[ns:] < model.regulator_information_ref)
+        print(f"[infer_mixture] Regulator information (regulator_information.csv): {len(low)} genes below "
+              f"regulator_information_ref = {model.regulator_information_ref:g}"
+              + (": " + ", ".join(f"{adata.var_names[j]} {model.regulator_info[ns + j]:.2f}" for j in low) if len(low) else ""))
+    # Depth settings and mode weights of the fit: every later step uses them (the NB parameters depend on them)
     import json
     with open(os.path.join(out_dir, 'mixture_depth.json'), 'w') as fh:
-        json.dump({'use_depth_factor': bool(model.use_depth_factor), 'depth_model': str(model.depth_model)}, fh)
+        json.dump({'use_depth_factor': bool(model.use_depth_factor), 'depth_model': str(model.depth_model),
+                   'mixture_weights_by_cell_type': bool(model.mixture_weights_by_cell_type),
+                   'mixture_type_min_cells': int(model.mixture_type_min_cells)}, fh)
 
     with open(os.path.join(out_dir, 'pi_init.pkl'), 'wb') as f:
         pickle.dump(model.pi_init, f)

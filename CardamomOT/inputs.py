@@ -40,7 +40,8 @@ PARAMETER_GROUPS = [
         'depth_model']),
     ('NB mixture and samples', [
         'batch_size_mixture', 'min_mixture_components', 'mixture_min_percentage', 'max_grid_levels',
-        'mixture_transit_nodes', 'mixture_central_position', 'dispersion_max', 'mixture_selection_criterion', 'integrate_samples', 'ref_sample_integration']),
+        'mixture_transit_nodes', 'mixture_central_position', 'dispersion_max', 'mixture_dispersion_per_mode',
+        'dispersion_bic_margin', 'dispersion_max_share', 'mixture_weights_by_cell_type', 'mixture_type_min_cells', 'mixture_selection_criterion', 'integrate_samples', 'ref_sample_integration']),
     ('Multiome (RNA + ATAC)', [
         'multiome', 'max_chrom_levels', 'max_regions_per_gene', 'max_modules_per_gene', 'estimate_gate_offset', 'max_chrom_states', 'compute_atac_capture',
         'atac_capture_reference_peaks', 'atac_copies', 'atac_eps_max', 'atac_eps_prior', 'atac_eps_prior_count',
@@ -49,17 +50,17 @@ PARAMETER_GROUPS = [
         'chrom_kbar_prior_weight', 'chrom_stationary_start', 'chrom_rna_readout',
         'chrom_self_regulation']),
     ('Network inference', [
-        'force_basins', 'temporal_basins', 'min_n_loops', 'ot_gene_weight_schedule', 'fit_ot_cost', 'ot_cost_scaling', 'ot_cost_clip', 'fit_network_cost', 'kappa_estimation', 'transition_constraint_weight', 'max_iter', 'batch_size_traj', 
+        'force_basins', 'temporal_basins', 'min_n_loops', 'ot_gene_weight_schedule', 'fit_ot_cost', 'ot_cost_scaling', 'ot_cost_clip', 'ot_fit_pairs', 'ot_fraction_final', 'fit_network_cost', 'kappa_estimation', 'transition_constraint_weight', 'max_iter', 'batch_size_traj', 
         'constrain_basal_uniform', 'network_condition_pen', 'mixed_effect_model_conditions',
         'weight_flow_matching',
         'flow_matching_nodes', 'flow_matching_nodes_position', 'flow_matching_in_ot',
-        'qut_level', 'network_ridge', 'one_hot_probas', 'transit_destination_targets', 'weight_network_distribution', 'match_kon_weight']),
+        'qut_level', 'network_ridge', 'regulator_information_penalty', 'regulator_information_ref', 'one_hot_probas', 'transit_destination_targets', 'weight_network_distribution', 'match_kon_weight']),
     ('mRNA memory and trajectories', [
         'inference_mrnas_direct', 'min_ratio']),
     ('Refine: kinetic rates by the free-running fit', [
         'refine_theta_with_sde', 'sde_refit_network', 'sde_free_theta', 'sde_adaptive_lasso', 'sde_qut_reps_adaptive', 'sde_qut_cells', 'fit_scale_theta', 'degradation_rates_per_condition', 'use_temporal_degradations',
         'sde_epochs', 'sde_lr', 'sde_lambda_theta', 'sde_lr_rates', 'sde_lr_decay', 'sde_lr_min_frac', 'sde_mode_cost',
-        'sde_kon_weight', 'sde_mrna_weight', 'sde_chrom_weight', 'sde_bptt', 'sde_protein_weight', 'sde_max_horizon',
+        'sde_kon_weight', 'sde_mrna_weight', 'sde_chrom_weight', 'sde_protein_weight', 'sde_max_horizon', 'sde_from_start',
         'sde_horizon_growth', 'sde_windows', 'refine_in_loop']),
     ('Model learning of the regulation function', [
         'model_learning_grn', 'model_learning_chrom', 'model_learning_phi', 'model_learning_herbach_form', 'herbach_threshold', 'herbach_threshold_sd', 'model_learning_threshold_bic', 'model_learning_form_neighbours', 'model_learning_herbach_m', 'model_learning_link', 'model_learning_kappa',
@@ -857,19 +858,24 @@ def project_parameters(project):
 
 
 def fitted_depth(project):
-    """Depth settings of the fitted mixture ({'use_depth_factor', 'depth_model'}, written by infer_mixture), or None."""
+    """Settings of the fitted mixture ({'use_depth_factor', 'depth_model', 'mixture_weights_by_cell_type',
+    'mixture_type_min_cells'}, written by infer_mixture), or None."""
     import json
     path = os.path.join(project, 'cardamomOT', 'mixture_depth.json')
     return json.load(open(path)) if os.path.exists(path) else None
 
 
 def apply_fitted_depth(model, project, verb=True):
-    """use_depth_factor and depth_model of the fitted mixture on model (the NB parameters were fitted with them);
-    a warning when the workbook now says otherwise (rerun infer_mixture to change them)."""
+    """use_depth_factor, depth_model, mixture_weights_by_cell_type and mixture_type_min_cells of the fitted mixture on
+    model (the NB parameters and the basins were fitted with them; a fit without mixture_weights_by_cell_type used
+    weights per time); a warning when the workbook now says otherwise (rerun infer_mixture to change them)."""
     fit = fitted_depth(project)
     if fit is None:
         return model
-    for attr in ('use_depth_factor', 'depth_model'):
+    fit = dict(fit)
+    fit.setdefault('mixture_weights_by_cell_type', False)
+    fit.setdefault('mixture_type_min_cells', model.mixture_type_min_cells)
+    for attr in ('use_depth_factor', 'depth_model', 'mixture_weights_by_cell_type', 'mixture_type_min_cells'):
         v = type(getattr(model, attr))(fit[attr])
         if verb and getattr(model, attr) != v:
             print(f"[CardamomOT] Warning: {attr} = {getattr(model, attr)!r} in the workbook, but the mixture was fitted "

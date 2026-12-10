@@ -53,6 +53,59 @@ def nb_cell_parameters(a, sample_idx=None):
     return a_c[:, :-1].max(axis=1), a_c[:, -1]
 
 
+DISPERSIONS_FILE = 'mixture_dispersions.npy'  # rates per level of the shared mixture (mixture_dispersion_per_mode)
+
+
+def save_dispersions(cardamom_dir, c_levels):
+    """Rates per level (M, G) of the mixture (mixture_dispersion_per_mode), the file removed when None."""
+    import os
+    path = os.path.join(cardamom_dir, DISPERSIONS_FILE)
+    if c_levels is not None:
+        np.save(path, np.asarray(c_levels, dtype=float))
+    elif os.path.exists(path):
+        os.remove(path)
+
+
+def load_dispersions(cardamom_dir):
+    """Rates per level (M, G) of the mixture, None without dispersion per mode."""
+    import os
+    path = os.path.join(cardamom_dir, DISPERSIONS_FILE)
+    return np.load(path) if os.path.exists(path) else None
+
+
+def dispersion_factor(a, kon, c_levels=None):
+    """
+    Factor f = c(sigma) / c_high (N, G) of cells at the normalised burst frequencies kon (N, G) with the rates per level
+    c_levels (M, G) of a shared mixture a (M+1, G): c(sigma) = c_high (c_low / c_high)^(1 - sigma), sigma the position
+    of kon between the lowest and highest levels; 1 without them (shared rate, or per-sample mixtures). The NB of a cell
+    is then NB(k1 kon f, c f): its mean k1 kon / c_high is kept.
+    """
+    a = np.asarray(a, dtype=float)
+    if c_levels is None or a.ndim != 2:
+        return 1.0
+    lv, cols = a[:-1], np.arange(a.shape[1])
+    k1 = np.maximum(lv.max(axis=0), 1e-300)
+    k_lo = lv.min(axis=0) / k1
+    c_lo, c_hi = np.asarray(c_levels, dtype=float)[np.argmin(lv, axis=0), cols], a[-1]
+    span = 1.0 - k_lo
+    sig = np.clip((np.asarray(kon, dtype=float) - k_lo) / np.where(span > 1e-12, span, 1.0), 0.0, 1.0)
+    sig = np.where(span > 1e-12, sig, 1.0)
+    return (c_lo / c_hi) ** (1.0 - sig)
+
+
+def burst_delta(a, c_levels=None):
+    """delta (G,) = log(c_low / c_high) of each gene of a shared mixture a (M+1, G) with the rates per level c_levels
+    (M, G): c(sigma) = c_high e^{delta (1 - sigma)}, the burst size of the mode at sigma that of the high mode times
+    e^{-delta (1 - sigma)}; None without (shared rate, per-sample mixtures)."""
+    a = np.asarray(a, dtype=float)
+    if c_levels is None or a.ndim != 2:
+        return None
+    lv, cols = a[:-1], np.arange(a.shape[1])
+    c_lo = np.asarray(c_levels, dtype=float)[np.argmin(lv, axis=0), cols]
+    d = np.log(np.maximum(c_lo, 1e-300) / np.maximum(a[-1], 1e-300))
+    return np.where(lv.max(axis=0) - lv.min(axis=0) > 1e-12 * np.maximum(lv.max(axis=0), 1e-300), d, 0.0)
+
+
 def integrate_counts(x, z, src, dst, rng, s=None):
     """Quantile-match counts x (N,) of one gene/sample, cell n being in mode z[n]; src/dst = (k (M,), c);
     s: (N,) depth factors or None."""

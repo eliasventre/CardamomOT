@@ -92,59 +92,74 @@ def _exp_conv3(a, b, c, h):
 
 
 @njit(cache=True)
-def _bridge_step(d1, d0, st, m, r, h):
+def _bridge_step(d1, d0, st, m, v, r, h):
     """
     Advance over h, with constant mRNA level m and protein rate r, the moments of the linear (x, P) system
-    (x shot noise relaxing at d0, P' = d1 x - r P), variances in burst-size units: st = (mu, V, Pf, Q, S, Cx, Cp) =
-    mean and variance of x, mean of P, Cov(x, P), Var(P), and the covariances of x and P with P at an earlier time.
+    (x shot noise relaxing at d0, P' = d1 x - r P), variances in units of the burst size of the high mode (stationary
+    variance v = m u, u the relative burst size of the mode): st = (mu, V, Pf, Q, S, Cx, Cp) = mean and variance of x,
+    mean of P, Cov(x, P), Var(P), and the covariances of x and P with P at an earlier time.
     """
     mu, V, Pf, Q, S, Cx, Cp = st
     rho = r + d0
     e_r, e_rho, e_2r = np.exp(-r * h), np.exp(-rho * h), np.exp(-2 * r * h)
     E_rho_2r = _exp_conv(rho, 2 * r, h)
     Pf_n = Pf * e_r + d1 * m * (-np.expm1(-r * h)) / r + d1 * (mu - m) * _exp_conv(d0, r, h)
-    Q_n = Q * e_rho + d1 * m * (-np.expm1(-rho * h)) / rho + d1 * (V - m) * _exp_conv(2 * d0, rho, h)
-    S_n = S * e_2r + 2 * d1 * (Q * E_rho_2r + d1 * m / rho * ((-np.expm1(-2 * r * h)) / (2 * r) - E_rho_2r)
-                               + d1 * (V - m) * _exp_conv3(2 * d0, rho, 2 * r, h))
+    Q_n = Q * e_rho + d1 * v * (-np.expm1(-rho * h)) / rho + d1 * (V - v) * _exp_conv(2 * d0, rho, h)
+    S_n = S * e_2r + 2 * d1 * (Q * E_rho_2r + d1 * v / rho * ((-np.expm1(-2 * r * h)) / (2 * r) - E_rho_2r)
+                               + d1 * (V - v) * _exp_conv3(2 * d0, rho, 2 * r, h))
     Cp_n = Cp * e_r + d1 * Cx * _exp_conv(d0, r, h)
-    return (m + (mu - m) * np.exp(-d0 * h), m + (V - m) * np.exp(-2 * d0 * h), Pf_n, Q_n, S_n,
+    return (m + (mu - m) * np.exp(-d0 * h), v + (V - v) * np.exp(-2 * d0 * h), Pf_n, Q_n, S_n,
             Cx * np.exp(-d0 * h), Cp_n)
 
 
 @njit(cache=True)
-def _bridge_moments(d1, d0, d0_end, r0, r1, P0, x0, m0, m1, alpha, alpha_b, T, tau):
-    """Moments of _bridge_step at tau and at T (mRNA levels m0 before alpha T, m1 after; protein rates r0 and mRNA
-    rates d0 before alpha_b T, r1 and d0_end after), from (x0, P0) at 0."""
+def _bridge_start(x0, m0, k0, u0):
+    """Latent mRNA at the start given the observed x0 (Poisson sampling, variance k0 m0) and the stationary law of
+    its mode (level m0, variance m0 u0): (conditional mean, conditional variance)."""
+    w = u0 / (u0 + k0)
+    return x0 * w + m0 * (1.0 - w), m0 * k0 * w
+
+
+@njit(cache=True)
+def _bridge_moments(d1, d0, d0_end, r0, r1, P0, x0, m0, m1, alpha, alpha_b, T, tau, V0, u0, u1):
+    """Moments of _bridge_step at tau and at T (mRNA levels m0 before alpha T, m1 after, relative burst sizes u0 / u1;
+    protein rates r0 and mRNA rates d0 before alpha_b T, r1 and d0_end after), from (x0, V0, P0) at 0."""
     a1 = np.minimum(alpha, alpha_b) * T
     a2 = np.maximum(alpha, alpha_b) * T
     f = 1.0 * (alpha < alpha_b)  # 1: the modes switch first
     m_mid = f * m1 + (1.0 - f) * m0
+    v0, v1 = m0 * u0, m1 * u1
+    v_mid = f * v1 + (1.0 - f) * v0
     r_mid = f * r0 + (1.0 - f) * r1
     d0_mid = f * d0 + (1.0 - f) * d0_end
     zero = 0.0 * (x0 + P0 + a1 + tau)
-    st = (x0 + zero, zero, P0 + zero, zero, zero, zero, zero)
+    st = (x0 + zero, V0 + zero, P0 + zero, zero, zero, zero, zero)
     # Forward to tau
-    st = _bridge_step(d1, d0, st, m0, r0, np.minimum(tau, a1))
-    st = _bridge_step(d1, d0_mid, st, m_mid, r_mid, np.minimum(np.maximum(tau - a1, 0.0), a2 - a1))
-    st = _bridge_step(d1, d0_end, st, m1, r1, np.maximum(tau - a2, 0.0))
+    st = _bridge_step(d1, d0, st, m0, v0, r0, np.minimum(tau, a1))
+    st = _bridge_step(d1, d0_mid, st, m_mid, v_mid, r_mid, np.minimum(np.maximum(tau - a1, 0.0), a2 - a1))
+    st = _bridge_step(d1, d0_end, st, m1, v1, r1, np.maximum(tau - a2, 0.0))
     st_tau = st
     # Then to T, with the covariances to P(tau)
     st = (st[0], st[1], st[2], st[3], st[4], st[3], st[4])
-    st = _bridge_step(d1, d0, st, m0, r0, np.maximum(a1 - tau, 0.0))
-    st = _bridge_step(d1, d0_mid, st, m_mid, r_mid, np.maximum(a2 - np.maximum(tau, a1), 0.0))
-    st = _bridge_step(d1, d0_end, st, m1, r1, T - np.maximum(tau, a2))
+    st = _bridge_step(d1, d0, st, m0, v0, r0, np.maximum(a1 - tau, 0.0))
+    st = _bridge_step(d1, d0_mid, st, m_mid, v_mid, r_mid, np.maximum(a2 - np.maximum(tau, a1), 0.0))
+    st = _bridge_step(d1, d0_end, st, m1, v1, r1, T - np.maximum(tau, a2))
     return st_tau, st
 
 
 @njit(cache=True)
-def prot_bridge_end(d1, d0, d0_end, r0, r1, P0, x0, x1, m0, m1, alpha, alpha_b, T):
+def prot_bridge_end(d1, d0, d0_end, r0, r1, P0, x0, x1, m0, m1, alpha, alpha_b, T, k0, k1, u0, u1):
     """
     Protein at T of the linear (two-moment) bridges of the bursty mRNA from x0 (t = 0) to x1 (t = T), P' = d1 x - r P:
     conditional mean given x1. mRNA levels (kon units) m0 before alpha T, m1 after; protein rates r0 and mRNA rates
     d0 before alpha_b T, r1 and d0_end after (r0 = r1 = d1 without dilution, d0_end = d0 without mrna_dilution).
+    x0 / x1 are observed counts: Poisson sampling of variance k0 / k1 x the level (bridge_noise; 0: exact mRNA); u0 /
+    u1: burst sizes of the start / end modes relative to that of the high mode (c_high / c(sigma); 1: shared rate).
     """
-    _, (muT, VT, PfT, QT, _, _, _) = _bridge_moments(d1, d0, d0_end, r0, r1, P0, x0, m0, m1, alpha, alpha_b, T, T)
-    return np.maximum(PfT + QT / np.maximum(VT, 1e-12) * (x1 - muT), 0.0)
+    x0c, V0 = _bridge_start(x0, m0, k0, u0)
+    _, (muT, VT, PfT, QT, _, _, _) = _bridge_moments(d1, d0, d0_end, r0, r1, P0, x0c, m0, m1, alpha, alpha_b, T, T,
+                                                     V0, u0, u1)
+    return np.maximum(PfT + QT / np.maximum(VT + k1 * np.maximum(muT, 0.0), 1e-12) * (x1 - muT), 0.0)
 
 
 @njit(inline='always')
@@ -155,16 +170,16 @@ def _exp_conv_s(lam, rho, h):
 
 
 @njit(inline='always')
-def _bridge_step_end(d1, d0, mu, V, Pf, Q, m, r, h):
+def _bridge_step_end(d1, d0, mu, V, Pf, Q, m, v, r, h):
     # Scalar _bridge_step restricted to (mu, V, Pf, Q), the moments of prot_bridge_end
     rho = r + d0
     Pf = Pf * math.exp(-r * h) + d1 * m * (-math.expm1(-r * h)) / r + d1 * (mu - m) * _exp_conv_s(d0, r, h)
-    Q = Q * math.exp(-rho * h) + d1 * m * (-math.expm1(-rho * h)) / rho + d1 * (V - m) * _exp_conv_s(2 * d0, rho, h)
-    return m + (mu - m) * math.exp(-d0 * h), m + (V - m) * math.exp(-2 * d0 * h), Pf, Q
+    Q = Q * math.exp(-rho * h) + d1 * v * (-math.expm1(-rho * h)) / rho + d1 * (V - v) * _exp_conv_s(2 * d0, rho, h)
+    return m + (mu - m) * math.exp(-d0 * h), v + (V - v) * math.exp(-2 * d0 * h), Pf, Q
 
 
 @njit(cache=True)
-def prot_bridge_end_row(d1, d0, d0_end, r0, r1, P0, x0, x1, fx1, m0, m1, fm1, alpha, alpha_b, T, out):
+def prot_bridge_end_row(d1, d0, d0_end, r0, r1, P0, x0, x1, fx1, m0, m1, fm1, alpha, alpha_b, T, k0, k1, u0, u1, out):
     """prot_bridge_end of one pair (1-D arrays (G,)) written into out, without temporaries (inner loop of the OT
     cost); the end levels are x1 * fx1 and m1 * fm1."""
     for g in range(out.shape[0]):
@@ -172,24 +187,29 @@ def prot_bridge_end_row(d1, d0, d0_end, r0, r1, P0, x0, x1, fx1, m0, m1, fm1, al
         a2 = max(alpha[g], alpha_b[g]) * T
         f = alpha[g] < alpha_b[g]  # the modes switch first
         m_end = m1[g] * fm1
+        v0, v_end = m0[g] * u0[g], m_end * u1[g]
         m_mid = m_end if f else m0[g]
+        v_mid = v_end if f else v0
         r_mid = r0[g] if f else r1[g]
         d0_mid = d0[g] if f else d0_end[g]
-        mu, V, Pf, Q = _bridge_step_end(d1[g], d0[g], x0[g], 0.0, P0[g], 0.0, m0[g], r0[g], a1)
-        mu, V, Pf, Q = _bridge_step_end(d1[g], d0_mid, mu, V, Pf, Q, m_mid, r_mid, a2 - a1)
-        mu, V, Pf, Q = _bridge_step_end(d1[g], d0_end[g], mu, V, Pf, Q, m_end, r1[g], T - a2)
-        out[g] = max(Pf + Q / max(V, 1e-12) * (x1[g] * fx1 - mu), 0.0)
+        w0 = u0[g] / (u0[g] + k0[g])  # start conditioned on the observed x0 (_bridge_start)
+        mu, V, Pf, Q = _bridge_step_end(d1[g], d0[g], x0[g] * w0 + m0[g] * (1.0 - w0), m0[g] * k0[g] * w0, P0[g], 0.0,
+                                        m0[g], v0, r0[g], a1)
+        mu, V, Pf, Q = _bridge_step_end(d1[g], d0_mid, mu, V, Pf, Q, m_mid, v_mid, r_mid, a2 - a1)
+        mu, V, Pf, Q = _bridge_step_end(d1[g], d0_end[g], mu, V, Pf, Q, m_end, v_end, r1[g], T - a2)
+        out[g] = max(Pf + Q / max(V + k1[g] * max(mu, 0.0), 1e-12) * (x1[g] * fx1 - mu), 0.0)
 
 
 @njit(cache=True)
-def prot_bridge(d1, d0, d0_end, r0, r1, P0, x0, x1, m0, m1, alpha, alpha_b, T, tau, P1):
+def prot_bridge(d1, d0, d0_end, r0, r1, P0, x0, x1, m0, m1, alpha, alpha_b, T, k0, k1, u0, u1, tau, P1):
     """
     Mean protein at tau in [0, T] of the bridges of prot_bridge_end, conditioned on x1 and on the protein P1 at T
     (P1 = prot_bridge_end).
     """
+    x0c, V0 = _bridge_start(x0, m0, k0, u0)
     (_, _, Pf, _, _, _, _), (muT, VT, PfT, QT, ST, Cx, Cp) = _bridge_moments(
-        d1, d0, d0_end, r0, r1, P0, x0, m0, m1, alpha, alpha_b, T, tau)
-    VT = np.maximum(VT, 1e-12)
+        d1, d0, d0_end, r0, r1, P0, x0c, m0, m1, alpha, alpha_b, T, tau, V0, u0, u1)
+    VT = np.maximum(VT + k1 * np.maximum(muT, 0.0), 1e-12)  # x1 observed with its Poisson sampling
     det = VT * ST - QT * QT
     ok = 1.0 * (det > 1e-10 * (VT * ST + 1e-300))
     det = np.maximum(det, 1e-300)
@@ -207,22 +227,23 @@ def _exp_conv3_s(a, b, c, h):
 
 
 @njit(inline='always')
-def _bridge_step_s(d1, d0, mu, V, Pf, Q, S, Cx, Cp, m, r, h):
+def _bridge_step_s(d1, d0, mu, V, Pf, Q, S, Cx, Cp, m, v, r, h):
     # Scalar _bridge_step (every moment)
     rho = r + d0
     e_r, e_rho, e_2r = math.exp(-r * h), math.exp(-rho * h), math.exp(-2 * r * h)
     E_rho_2r = _exp_conv_s(rho, 2 * r, h)
     Pf_n = Pf * e_r + d1 * m * (-math.expm1(-r * h)) / r + d1 * (mu - m) * _exp_conv_s(d0, r, h)
-    Q_n = Q * e_rho + d1 * m * (-math.expm1(-rho * h)) / rho + d1 * (V - m) * _exp_conv_s(2 * d0, rho, h)
-    S_n = S * e_2r + 2 * d1 * (Q * E_rho_2r + d1 * m / rho * ((-math.expm1(-2 * r * h)) / (2 * r) - E_rho_2r)
-                               + d1 * (V - m) * _exp_conv3_s(2 * d0, rho, 2 * r, h))
+    Q_n = Q * e_rho + d1 * v * (-math.expm1(-rho * h)) / rho + d1 * (V - v) * _exp_conv_s(2 * d0, rho, h)
+    S_n = S * e_2r + 2 * d1 * (Q * E_rho_2r + d1 * v / rho * ((-math.expm1(-2 * r * h)) / (2 * r) - E_rho_2r)
+                               + d1 * (V - v) * _exp_conv3_s(2 * d0, rho, 2 * r, h))
     Cp_n = Cp * e_r + d1 * Cx * _exp_conv_s(d0, r, h)
-    return (m + (mu - m) * math.exp(-d0 * h), m + (V - m) * math.exp(-2 * d0 * h), Pf_n, Q_n, S_n,
+    return (m + (mu - m) * math.exp(-d0 * h), v + (V - v) * math.exp(-2 * d0 * h), Pf_n, Q_n, S_n,
             Cx * math.exp(-d0 * h), Cp_n)
 
 
 @njit(cache=True)
-def prot_bridge_row(d1, d0, d0_end, r0, r1, P0, x0, x1, fx1, m0, m1, fm1, alpha, alpha_b, T, tau, P1, out):
+def prot_bridge_row(d1, d0, d0_end, r0, r1, P0, x0, x1, fx1, m0, m1, fm1, alpha, alpha_b, T, k0, k1, u0, u1, tau, P1,
+                    out):
     """prot_bridge of one pair (1-D arrays (G,), T and tau scalars) written into out, without temporaries (flow-matching
     nodes of the OT cost); the end levels are x1 * fx1 and m1 * fm1."""
     for g in range(out.shape[0]):
@@ -230,24 +251,28 @@ def prot_bridge_row(d1, d0, d0_end, r0, r1, P0, x0, x1, fx1, m0, m1, fm1, alpha,
         a2 = max(alpha[g], alpha_b[g]) * T
         f = alpha[g] < alpha_b[g]  # the modes switch first
         m_end = m1[g] * fm1
+        v0, v_end = m0[g] * u0[g], m_end * u1[g]
         m_mid = m_end if f else m0[g]
+        v_mid = v_end if f else v0
         r_mid = r0[g] if f else r1[g]
         d0_mid = d0[g] if f else d0_end[g]
+        w0 = u0[g] / (u0[g] + k0[g])  # start conditioned on the observed x0 (_bridge_start)
         # Forward to tau
-        mu, V, Pf, Q, S, Cx, Cp = _bridge_step_s(d1[g], d0[g], x0[g], 0.0, P0[g], 0.0, 0.0, 0.0, 0.0, m0[g], r0[g],
-                                                 min(tau, a1))
-        mu, V, Pf, Q, S, Cx, Cp = _bridge_step_s(d1[g], d0_mid, mu, V, Pf, Q, S, Cx, Cp, m_mid, r_mid,
+        mu, V, Pf, Q, S, Cx, Cp = _bridge_step_s(d1[g], d0[g], x0[g] * w0 + m0[g] * (1.0 - w0), m0[g] * k0[g] * w0,
+                                                 P0[g], 0.0, 0.0, 0.0, 0.0, m0[g], v0, r0[g], min(tau, a1))
+        mu, V, Pf, Q, S, Cx, Cp = _bridge_step_s(d1[g], d0_mid, mu, V, Pf, Q, S, Cx, Cp, m_mid, v_mid, r_mid,
                                                  min(max(tau - a1, 0.0), a2 - a1))
-        mu, V, Pf, Q, S, Cx, Cp = _bridge_step_s(d1[g], d0_end[g], mu, V, Pf, Q, S, Cx, Cp, m_end, r1[g],
+        mu, V, Pf, Q, S, Cx, Cp = _bridge_step_s(d1[g], d0_end[g], mu, V, Pf, Q, S, Cx, Cp, m_end, v_end, r1[g],
                                                  max(tau - a2, 0.0))
         Pf_tau = Pf
         # Then to T, with the covariances to P(tau)
-        mu, V, Pf, Q, S, Cx, Cp = _bridge_step_s(d1[g], d0[g], mu, V, Pf, Q, S, Q, S, m0[g], r0[g], max(a1 - tau, 0.0))
-        mu, V, Pf, Q, S, Cx, Cp = _bridge_step_s(d1[g], d0_mid, mu, V, Pf, Q, S, Cx, Cp, m_mid, r_mid,
+        mu, V, Pf, Q, S, Cx, Cp = _bridge_step_s(d1[g], d0[g], mu, V, Pf, Q, S, Q, S, m0[g], v0, r0[g],
+                                                 max(a1 - tau, 0.0))
+        mu, V, Pf, Q, S, Cx, Cp = _bridge_step_s(d1[g], d0_mid, mu, V, Pf, Q, S, Cx, Cp, m_mid, v_mid, r_mid,
                                                  max(a2 - max(tau, a1), 0.0))
-        mu, V, Pf, Q, S, Cx, Cp = _bridge_step_s(d1[g], d0_end[g], mu, V, Pf, Q, S, Cx, Cp, m_end, r1[g],
+        mu, V, Pf, Q, S, Cx, Cp = _bridge_step_s(d1[g], d0_end[g], mu, V, Pf, Q, S, Cx, Cp, m_end, v_end, r1[g],
                                                  T - max(tau, a2))
-        V = max(V, 1e-12)
+        V = max(V + k1[g] * max(mu, 0.0), 1e-12)  # x1 observed with its Poisson sampling
         det = V * S - Q * Q
         ok = det > 1e-10 * (V * S + 1e-300)
         det = max(det, 1e-300)
@@ -398,24 +423,26 @@ def seg_det(P0, s, d1p, T, tau, K, bnd, lev, rate):
 
 
 @njit(cache=True)
-def seg_bridge(d1p, x0, P0, x1, P1, T, tau, K, bnd, lev, rate, d0s):
+def seg_bridge(d1p, x0, P0, x1, P1, T, tau, K, bnd, lev, rate, d0s, k0, k1):
     """Mean protein at tau of the mRNA bridges (prot_bridge_end at tau = T, else prot_bridge conditioned on P1) over
-    the segments (mRNA level lev, protein rate, mRNA rate of each)."""
-    st = (x0, 0.0, P0, 0.0, 0.0, 0.0, 0.0)
+    the segments (mRNA level lev, protein rate, mRNA rate of each); x0 / x1 observed with the Poisson sampling k0 / k1
+    (bridge_noise), the burst size that of the high mode (no dispersion per mode on the genes with regions)."""
+    x0c, V0 = _bridge_start(x0, lev[0], k0, 1.0)
+    st = (x0c, V0, P0, 0.0, 0.0, 0.0, 0.0)
     for k in range(K):
         h = min(bnd[k + 1] * T, tau) - bnd[k] * T
         if h > 0:
-            st = _bridge_step(d1p, d0s[k], st, lev[k], rate[k], h)
+            st = _bridge_step(d1p, d0s[k], st, lev[k], lev[k], rate[k], h)
     if tau >= T:
-        return max(st[2] + st[3] / max(st[1], 1e-12) * (x1 - st[0]), 0.0)
+        return max(st[2] + st[3] / max(st[1] + k1 * max(st[0], 0.0), 1e-12) * (x1 - st[0]), 0.0)
     Pf = st[2]
     st = (st[0], st[1], st[2], st[3], st[4], st[3], st[4])
     for k in range(K):
         h = bnd[k + 1] * T - max(bnd[k] * T, tau)
         if h > 0:
-            st = _bridge_step(d1p, d0s[k], st, lev[k], rate[k], h)
+            st = _bridge_step(d1p, d0s[k], st, lev[k], lev[k], rate[k], h)
     muT, VT, PfT, QT, ST, Cx, Cp = st
-    VT = max(VT, 1e-12)
+    VT = max(VT + k1 * max(muT, 0.0), 1e-12)
     det = VT * ST - QT * QT
     if det > 1e-10 * (VT * ST + 1e-300):
         wx, wp = (ST * Cx - QT * Cp) / det, (VT * Cp - QT * Cx) / det
@@ -426,12 +453,13 @@ def seg_bridge(d1p, x0, P0, x1, P1, T, tau, K, bnd, lev, rate, d0s):
 
 @njit(parallel=True, cache=True)
 def prot_chrom_rows(out, bridge, tau, T, alpha, alpha_b, ac, c0, c1, reg, dims, gtab, p0, p1, klow, gf0, gf1,
-                    r0, r1, d00, d01, d1p, s, P0, x0, x1, P1, tr0, tr1):
+                    r0, r1, d00, d01, d1p, s, P0, x0, x1, P1, tr0, tr1, k0, k1):
     """Proteins at tau (n,) of the rows (n, G) for the genes with a changing region (chrom_switches), written into out
     (n, G), filled beforehand by the flow without chromatin switches; the others are left as they are. bridge: mRNA
     bridges (seg_bridge; x0, x1, P1, d00, d01 used), else the deterministic flow (seg_det). T (n,) lengths of the
     intervals; ac (n, R); c0 / c1 (n, G, Rmax); reg, dims (G, Rmax); gtab (G, Mmax); klow (n, G) lowest level of each
-    gene in the units of p0 / p1; tr0 / tr1 (n, G) basins of the start / end in a transition state; other arrays (n, G)."""
+    gene in the units of p0 / p1; tr0 / tr1 (n, G) basins of the start / end in a transition state; k0 / k1 (n, G)
+    Poisson sampling of x0 / x1 (bridge_noise); other arrays (n, G)."""
     n, G = out.shape
     Rm = reg.shape[1]
     for i in prange(n):
@@ -446,7 +474,7 @@ def prot_chrom_rows(out, bridge, tau, T, alpha, alpha_b, ac, c0, c1, reg, dims, 
                                tr0[i, g] > 0, tr1[i, g] > 0)
             if bridge:
                 out[i, g] = seg_bridge(d1p[i, g], x0[i, g], P0[i, g], x1[i, g], P1[i, g], T[i], tau[i], K, bnd, lev,
-                                       rate, d0s)
+                                       rate, d0s, k0[i, g], k1[i, g])
             else:
                 out[i, g] = seg_det(P0[i, g], s[i, g], d1p[i, g], T[i], tau[i], K, bnd, lev, rate)
 
@@ -601,7 +629,8 @@ def _ot_cost(vect_kon_init, vect_kon_end, vect_prot_init, vect_rna_init, vect_rn
                             ci_c1=np.zeros((0, 0, 0), dtype=np.int64), ci_reg=np.zeros((0, 0), dtype=np.int64),
                             ci_dims=np.zeros((0, 0), dtype=np.int64), ci_gtab=np.zeros((0, 0)),
                             ci_klow=np.zeros(0), ci_tr0=np.zeros((0, 0), dtype=np.int64),
-                            ci_tr1=np.zeros((0, 0), dtype=np.int64)) -> np.ndarray:
+                            ci_tr1=np.zeros((0, 0), dtype=np.int64), bk_init=np.zeros((0, 0)),
+                            bk_end=np.zeros((0, 0)), bu_init=np.zeros((0, 0)), bu_end=np.zeros((0, 0))) -> np.ndarray:
     """
     OT cost between n1 trajectory ends and n2 real cells: w A + (1 - w) [(1 - 1/G) B + (1/G) P], with
     A = |Δ mRNA s1|² (mRNA in kon units, as the modes and proteins: k_z / k1 at the mean of mode z),
@@ -655,6 +684,8 @@ def _ot_cost(vect_kon_init, vect_kon_end, vect_prot_init, vect_rna_init, vect_rn
     the slots, ci_gtab (G, Mmax) hard gates, ci_klow (G,) lowest level in the units of the modes, ci_tr0 (n1, G) /
     ci_tr1 (n2, G) basins in a transition state, ungated): end proteins, nodes
     and gate of the flow-matching nodes (chrom_gate_at; target of the side of the basin, fm_effective_target).
+    Bridges: bk_init (n1, G) / bk_end (n2, G) Poisson sampling of the observed mRNA of the sources / targets, bu_init /
+    bu_end burst sizes of their modes relative to the high mode (bridge_noise); empty: exact mRNA, shared rate.
     """
     n1, G = vect_rna_init.shape
     gmask = g_active if g_active.shape[0] == G else np.ones(G)
@@ -678,6 +709,11 @@ def _ot_cost(vect_kon_init, vect_kon_end, vect_prot_init, vect_rna_init, vect_rn
     Rm = ci_reg.shape[1] if ci_on else 0
     tr0_a = ci_tr0 if ci_tr0.shape[0] == n1 else np.zeros((n1, G), dtype=np.int64)
     tr1_a = ci_tr1 if ci_tr1.shape[0] == n2 else np.zeros((n2, G), dtype=np.int64)
+    # Bridges: observation noise and relative burst sizes of the sources and targets
+    bk0 = bk_init if bk_init.shape[0] == n1 else np.zeros((n1, G))
+    bk1 = bk_end if bk_end.shape[0] == n2 else np.zeros((n2, G))
+    bu0 = bu_init if bu_init.shape[0] == n1 else np.ones((n1, G))
+    bu1 = bu_end if bu_end.shape[0] == n2 else np.ones((n2, G))
     # mRNA in kon units (s1 = c / k1 of the sample)
     kon_rna_end = vect_rna_end * s1
     kon_rna_init = vect_rna_init * s1
@@ -757,7 +793,8 @@ def _ot_cost(vect_kon_init, vect_kon_end, vect_prot_init, vect_rna_init, vect_rn
                     if b_end.shape[0] == n2 else alpha_i
                 g_j = g_end[j] if g_end.shape[0] == n2 else g_i
                 prot_bridge_end_row(d1, d0_i, d0_j, d1_i, r_j, prot_init_i, x0_i, kon_rna_end[j], rna_to_x * g_j,
-                                    mode_raw_i, mode_end[j], g_j, alpha_i, alpha_b, delta_t, prot_end_i[j])
+                                    mode_raw_i, mode_end[j], g_j, alpha_i, alpha_b, delta_t, bk0[i], bk1[j], bu0[i],
+                                    bu1[j], prot_end_i[j])
             elif b_end.shape[0] == n2:
                 d1_j = d1 + b_end[j]
                 g_j = g_end[j] if g_end.shape[0] == n2 else 1.0
@@ -789,7 +826,7 @@ def _ot_cost(vect_kon_init, vect_kon_end, vect_prot_init, vect_rna_init, vect_rn
                                            ci_rate[j, g], ci_d0s[j, g], tr0_a[i, g] > 0, tr1_a[j, g] > 0)
                         prot_end_i[j, g] = seg_bridge(d1[g], x0_i[g], prot_init_i[g], kon_rna_end[j, g] * rna_to_x * g_c,
                                                       0.0, delta_t, delta_t, K, ci_bnd[j, g], ci_lev[j, g],
-                                                      ci_rate[j, g], ci_d0s[j, g])
+                                                      ci_rate[j, g], ci_d0s[j, g], bk0[i, g], bk1[j, g])
                     elif dil_c:
                         K = chrom_segments(alpha_i[g], ab_c[g], n_sw, ci_ts, ci_gs, mode_init_i[g] * d1_i[g] / d1[g],
                                            mode_end[j, g] * g_c, ci_klow[g], g_i, g_c, d1_i[g], d1[g] + b_end[j],
@@ -819,8 +856,8 @@ def _ot_cost(vect_kon_init, vect_kon_end, vect_prot_init, vect_rna_init, vect_rn
                     node_i[q, j, :ns] = stim_vals * scale_proteins
                     if bridge:
                         prot_bridge_row(d1, d0_i, d0_q, d1_i, r_q, prot_init_i, x0_i, kon_rna_end[j], rna_to_x * g_q,
-                                        mode_raw_i, mode_end[j], g_q, alpha_i, ab_j, delta_t, fr * delta_t,
-                                        prot_end_i[j], node_i[q, j, ns:])
+                                        mode_raw_i, mode_end[j], g_q, alpha_i, ab_j, delta_t, bk0[i], bk1[j], bu0[i],
+                                        bu1[j], fr * delta_t, prot_end_i[j], node_i[q, j, ns:])
                     elif dil_j:
                         d1_q = d1 + b_end[j]
                         g_q = g_end[j] if g_end.shape[0] == n2 else 1.0
@@ -840,7 +877,7 @@ def _ot_cost(vect_kon_init, vect_kon_end, vect_prot_init, vect_rna_init, vect_rn
                                 node_i[q, j, ns + g] = seg_bridge(
                                     d1[g], x0_i[g], prot_init_i[g], kon_rna_end[j, g] * rna_to_x * g_c,
                                     prot_end_i[j, g], delta_t, fr * delta_t, K, ci_bnd[j, g], ci_lev[j, g],
-                                    ci_rate[j, g], ci_d0s[j, g])
+                                    ci_rate[j, g], ci_d0s[j, g], bk0[i, g], bk1[j, g])
                             else:
                                 d1p = d1[g] if dil_j else d1_i[g]
                                 node_i[q, j, ns + g] = seg_det(prot_init_i[g], s1[g], d1p, delta_t, fr * delta_t, K,
@@ -870,9 +907,10 @@ def _ot_cost(vect_kon_init, vect_kon_end, vect_prot_init, vect_rna_init, vect_rn
             s_j = np.ascontiguousarray(sigma[j, ns:, 1])
             wg_j = w_genes * gate_end[j] if gate_end.shape[0] == n2 else w_genes  # multiome: gates weigh the genes
             if net_mode == 2:  # warped targets of the real cells
-                cost_net[i, j] = np.sum(wg_j * ordinal_terms(s_j, u1_end[j], u2_end[j], ord_c, False)[0])
+                c_j = ordinal_terms(s_j, u1_end[j], u2_end[j], ord_c, False)[0]
             else:
-                cost_net[i, j] = np.sum(wg_j * net_cost(s_j, tau_end[j], net_mode))
+                c_j = net_cost(s_j, tau_end[j], net_mode)
+            cost_net[i, j] = np.sum(wg_j * c_j)
             cost_prot[i, j] = np.sum(diff_prot * diff_prot)
         if Qf > 0:  # flow matching: targets (and gates) of the source before each gene's switch, of the cell after
             fm_i = np.zeros(n2)
@@ -1037,7 +1075,7 @@ def prot_chrom_override(P, chrom, alpha, alpha_b, P0, T, tau):
     """Proteins P (n, G) at tau (scalar or (n,) / (n, 1)) of intervals of lengths T, with the genes having a changing
     region recomputed on their chromatin segments (prot_chrom_rows); chrom: dict of the rows (chrom_interp of the
     model: ac, c0, c1, reg, dims, gtab, p0, p1, klow, gf0, gf1, r0, r1, d1p, s, and with bridge True d00, d01, x0, x1,
-    P1); None: P unchanged."""
+    P1, k0, k1); None: P unchanged."""
     if chrom is None:
         return P
     n, G = P.shape
@@ -1051,7 +1089,8 @@ def prot_chrom_override(P, chrom, alpha, alpha_b, P0, T, tau):
                     f(chrom['gf1']), f(chrom['r0']), f(chrom['r1']), f(chrom['d00']) if br else z,
                     f(chrom['d01']) if br else z, f(chrom['d1p']), f(chrom['s']), f(P0),
                     f(chrom['x0']) if br else z, f(chrom['x1']) if br else z, f(chrom['P1']) if br else z,
-                    np.ascontiguousarray(chrom['tr0'], dtype=np.int64), np.ascontiguousarray(chrom['tr1'], dtype=np.int64))
+                    np.ascontiguousarray(chrom['tr0'], dtype=np.int64), np.ascontiguousarray(chrom['tr1'], dtype=np.int64),
+                    f(chrom.get('k0', 0.0)) if br else z, f(chrom.get('k1', 0.0)) if br else z)
     return out
 
 
@@ -1059,7 +1098,7 @@ def inference_alpha(d1, s1, alpha_init, y_kon_init_true, y_kon_init, y_prot_init
                     y_kon_end_true, y_kon_end, y_prot_end, y_rna_end, mode_init, mode_end,
                     basal, inter, ks, delta_t, tol=0.6, n_pas=25, samples_data=None, stim_vals=np.ones(1), scale_proteins=1,
                     d1_end=None, d0=None, d1_prod=None, rna_to_x=1.0, spec=None, d0_end=None, chrom=None,
-                    kon_change=None):
+                    kon_change=None, noise=None):
     """
     Switching fractions: for each gene whose mode changes, the earliest fraction of the step at which the network
     commits it to its new mode (blended with the previous value by the size of the change). d1 / d1_end: relaxation
@@ -1072,7 +1111,8 @@ def inference_alpha(d1, s1, alpha_init, y_kon_init_true, y_kon_init, y_prot_init
     chrom (multiome): proteins of the genes with a changing region on their chromatin segments (prot_chrom_override),
     the basin at alpha, the gate at alpha_c; the commitment is that of the ungated network (basin only).
     kon_change: (start, end) (n, G_genes) levels whose change weights the update (multiome: ungated basin levels);
-    None: y_kon_init_true / y_kon_end_true.
+    None: y_kon_init_true / y_kon_end_true. noise: (k0, k1, u0, u1) (n, G_genes) of the bridges (bridge_noise), None:
+    exact mRNA and shared rate.
     """
     stim_vals = np.asarray(stim_vals, dtype=float)
     ns = stim_vals.shape[-1]  # (ns,) or one row per cell (per-sample schedules)
@@ -1093,13 +1133,16 @@ def inference_alpha(d1, s1, alpha_init, y_kon_init_true, y_kon_init, y_prot_init
         x_init, x_end = y_rna_init[:, ns:] * s1 * rna_to_x, y_rna_end[:, ns:] * s1 * rna_to_x
         r_end = d1 if d1_end is None else d1_end
         d0_e = d0 if d0_end is None else d0_end
+        if noise is None:
+            noise = (np.zeros_like(x_init), np.zeros_like(x_init), np.ones_like(x_init), np.ones_like(x_init))
 
     while t < 1 and np.min(cnt) < 1:
         tp = t
         if d0 is not None:
             alpha_b = alpha if d1_end is None else birth_alpha(alpha, y_kon_init_true[:, ns:], y_kon_end_true[:, ns:], tol)
             y_prot[:, ns:] = prot_bridge(d1_prod, d0, d0_e, d1, r_end, y_prot_init[:, ns:], x_init, x_end,
-                                         mode_init, mode_end, alpha, alpha_b, delta_t, tp * delta_t, y_prot_end[:, ns:])
+                                         mode_init, mode_end, alpha, alpha_b, delta_t, *noise, tp * delta_t,
+                                         y_prot_end[:, ns:])
         elif d1_end is None:
             y_prot[:, ns:] = find_next_prot(d1, y_prot_init[:, ns:], y_rna_init[:, ns:], y_rna_end[:, ns:],
                         mode_init, mode_end, np.minimum(alpha / tp, 1.0), s1, tp * delta_t)

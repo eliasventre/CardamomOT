@@ -64,7 +64,7 @@ import pandas as pd
 from CardamomOT.inference.depth_model import nb_numpy_params
 from CardamomOT import NetworkModel as NetworkModel_beta, find_data_file, load_network_array, load_simul_parameters
 from CardamomOT.inputs import input_dir, removed_samples
-from CardamomOT.inference.integration import nb_cell_parameters
+from CardamomOT.inference.integration import nb_cell_parameters, load_dispersions, dispersion_factor
 from CardamomOT.inference.seeding import common_uniforms, common_nb
 from CardamomOT.run_options import parse_step_options, settings, configure
 from CardamomOT.config import n_inference_stimuli
@@ -141,6 +141,7 @@ def test_pass(p, opts, adata, cardamom_dir, removed=()):
 
     try:
         model.a = np.load(os.path.join(cardamom_dir, 'mixture_parameters.npy'))
+        model.c_levels = load_dispersions(cardamom_dir)  # rates per level (dispersion per mode), if any
         model.transit_nodes = np.load(os.path.join(cardamom_dir, 'mixture_transit_nodes.npy'))
         model.d = np.load(os.path.join(cardamom_dir, 'degradations.npy'))
         pi_init_path = os.path.join(cardamom_dir, 'pi_init.pkl')
@@ -521,6 +522,7 @@ def validation_pass(p, opts, adata_rem, removed, refs, cardamom_dir):
     train = ad.read_h5ad(os.path.join(p, 'Data', f'data_{split}.h5ad'))
     names = sample_names(train)
     base, _ = load_simulation_model(p, opts, train, tag='[infer_test]')
+    base.c_levels = load_dispersions(os.path.join(p, 'cardamomOT'))  # NB draws: rates per level, if any
     ns = base.n_stimuli
     T_tr = np.sort(np.unique(base.times_data))
     N = int(np.sum(base.times_data == T_tr[0]))
@@ -576,7 +578,8 @@ def validation_pass(p, opts, adata_rem, removed, refs, cardamom_dir):
                 rows = t_sim == t
                 depth[rows] = rng_d.choice(s_obs[t_cells == t_obs[np.argmin(np.abs(t_obs - t))]], int(rows.sum()))
         sd_ = 1.0 if depth is None else depth[:, None]
-        n_param, p_param = nb_numpy_params((k1c + 1e-6) * kon, cc, sd_, m.depth_model)
+        f = dispersion_factor(m.a, kon, m.c_levels)  # rate c(sigma) / c_high (1: shared)
+        n_param, p_param = nb_numpy_params((k1c + 1e-6) * kon * f, cc * f, sd_, m.depth_model)
         n_param = np.maximum(n_param[:, ns:], 1e-6)
         p_param = np.clip(np.broadcast_to(p_param, (n_sim, p_param.shape[-1]))[:, ns:], 1e-6, 1 - 1e-6)
         x = common_nb(n_param, p_param, common_uniforms(m._simulation_seed(), n_param.shape, 18))

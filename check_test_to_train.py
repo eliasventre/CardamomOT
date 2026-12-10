@@ -45,7 +45,7 @@ def draw_test_stages(p, opts, adata, cardamom_dir):
     """
     from CardamomOT import NetworkModel
     from CardamomOT.run_options import configure
-    from CardamomOT.inference.integration import nb_cell_parameters
+    from CardamomOT.inference.integration import nb_cell_parameters, load_dispersions, dispersion_factor
     from CardamomOT.inference.depth_model import nb_numpy_params
     from CardamomOT.inference.depth import state_depth, simulation_depth
     from CardamomOT.inference.seeding import common_uniforms, common_nb
@@ -64,6 +64,7 @@ def draw_test_stages(p, opts, adata, cardamom_dir):
     rna_test, prot_traj_test, prot_simul = load('data_rna_test'), load('data_prot_test'), load('data_prot_simul_test')
     real_idx_test = load('data_traj_real_idx_test').astype(int)
     a = load('mixture_parameters_test')
+    c_levels = load_dispersions(cardamom_dir) if np.ndim(a) == 2 else None  # rates per level of the shared mixture
     s_raw = load('data_samples_test')
     s_test = None if s_raw.dtype == object else np.asarray(s_raw).astype(int)
     ns = rna_test.shape[1] - G
@@ -78,7 +79,8 @@ def draw_test_stages(p, opts, adata, cardamom_dir):
         # NB counts (G, N) (per-sample mixtures if any) at the depths of the test cells mimicked
         k1c, cc = nb_cell_parameters(a, sample_idx)
         sd = 1.0 if depth is None else depth[:, None]  # depth_model: NB(k s, c) or NB(k, c / s)
-        n_param, p_param = nb_numpy_params((k1c + 1e-6) * kon, cc, sd, model.depth_model)
+        f = dispersion_factor(a, kon, c_levels)  # rate c(sigma) / c_high (dispersion per mode; 1: shared)
+        n_param, p_param = nb_numpy_params((k1c + 1e-6) * kon * f, cc * f, sd, model.depth_model)
         n_param, p_param = n_param[:, ns:].T, np.broadcast_to(p_param, n_param.shape)[:, ns:].T  # (G, N)
         n_param = np.maximum(n_param, 1e-6)
         p_param = np.clip(p_param, 1e-6, 1 - 1e-6)

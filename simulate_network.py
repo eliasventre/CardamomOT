@@ -20,6 +20,7 @@ Output files:
 """
 import sys; sys.path += ['../']
 import numpy as np
+from CardamomOT.inference.integration import load_dispersions
 from CardamomOT import NetworkModel as NetworkModel_beta, load_simul_parameters
 from CardamomOT.inputs import input_dir
 from CardamomOT.run_options import parse_step_options, settings, configure, configure_simulation
@@ -98,6 +99,7 @@ def load_simulation_model(p, opts, adata, tag='[simulate_network]'):
             model.n_stimuli = n_stimuli_inter
         model.basal_t, model.inter_t = prm['basal_t'], prm['inter_t']
         model.a = np.load(os.path.join(p, 'cardamomOT', 'mixture_parameters.npy'))
+        model.c_levels = load_dispersions(os.path.join(p, 'cardamomOT'))  # rates per level (dispersion per mode), if any
         model.prot = prm['prot']
         model.rna = np.load(os.path.join(p, 'cardamomOT', 'data_rna.npy'))
         model.times_data = np.load(os.path.join(p, 'cardamomOT', 'data_times.npy'))

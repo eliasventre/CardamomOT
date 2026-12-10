@@ -26,6 +26,9 @@ Output files:
     - cardamom/inter.npy: gene interaction matrix (G×G)
     - cardamom/importance.npy: signed importance of each regulation (share of the deviance of its target explained by
       its regulators, split in proportion to |theta|), as inter
+    - cardamomOT/edge_identifiability.npz: local identifiability of the regulations (Fisher information of the network fit,
+      basals profiled out): z / se (C, G, G) [condition, regulator, target], corr (C, G, G, G) correlations of the
+      estimates of each target (near -1: substitutes), lam_min (C, G) and flat (C, G, G) flattest combination per target
     - cardamom/basal.npy: basal expression parameters per sample (n_samples×G)
     - cardamom/alpha.npy: cellular scaling factors
     - cardamomOT/alpha_chrom.npy (multiome): switch fractions of the regions along the trajectories (T - 1, N, R)
@@ -40,6 +43,7 @@ Output files:
 """
 import sys; sys.path += ['../']
 import numpy as np
+from CardamomOT.inference.integration import load_dispersions
 from CardamomOT import NetworkModel as NetworkModel_beta, find_data_file
 from CardamomOT.inputs import input_dir
 from CardamomOT import check_stationary, STATIONARY_EXIT_CODE, STATIONARY_MESSAGE
@@ -120,6 +124,7 @@ def main(argv):
         model.basins = np.load(os.path.join(p, 'cardamomOT', 'basins.npy'))
         model.proba_init = np.load(os.path.join(p, 'cardamomOT', 'proba_init.npy'))
         model.a = np.load(os.path.join(p, 'cardamomOT', 'mixture_parameters.npy'))
+        model.c_levels = load_dispersions(os.path.join(p, 'cardamomOT'))  # rates per level (dispersion per mode), if any
         model.transit_nodes = np.load(os.path.join(p, 'cardamomOT', 'mixture_transit_nodes.npy'))
         # Multiome: joint states (u, c) of the genes with regions, gates of the cells
         from CardamomOT.multiome import attach_atac, load_chromatin_regions, load_joint_states
@@ -460,6 +465,12 @@ def main(argv):
     # Signed importance of each regulation (comparable between targets): network shown in the reports
     if model.importance is not None:
         np.save(os.path.join(cardamom_dir, 'importance'), model.importance)
+    # Local identifiability of the regulations (Fisher information of the network fit): uncertain regulators
+    ident_path = os.path.join(cardamom_dir, 'edge_identifiability.npz')
+    if model.edge_identifiability is not None:
+        np.savez(ident_path, **model.edge_identifiability)
+    elif os.path.exists(ident_path):
+        os.remove(ident_path)
     # EBIC selection of the regulators (last pruning pass): one row per target, condition fitted apart and sub-sample
     bic_path = os.path.join(cardamom_dir, 'network_bic_selection.csv')
     bic_tab = getattr(model, 'network_bic_table', None)

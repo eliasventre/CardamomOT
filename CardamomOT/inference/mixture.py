@@ -81,7 +81,7 @@ def _rate_mean_mle(A, x, s, b, n_steps=3):
     return float(b)
 
 
-def infer_kinetics_temporal(x, times, a_init=np.ones(100), b_init=1, max_iter=100, seuil=0.001, tol=1e-6, verb=False,
+def infer_kinetics_temporal(x, times, a_init=None, b_init=1, max_iter=100, seuil=0.001, tol=1e-6, verb=False,
                             s=None, c_max=None) -> tuple[Any, Any]:
     """
     Original version used for initialization with discrete timepoints.
@@ -92,6 +92,7 @@ def infer_kinetics_temporal(x, times, a_init=np.ones(100), b_init=1, max_iter=10
     """
     t = np.sort(list(set(times)))
     m: int = t.size
+    a_init = np.ones(m) if a_init is None else np.asarray(a_init, dtype=float)  # start of each group
     n = np.zeros(m)
     a = np.zeros(m)
     b = np.zeros(m)
@@ -202,19 +203,23 @@ def large_groups(groups):
     return ok[inv]
 
 
-def group_init(x, groups_list, seuil=0.001, s=None, c_max=None):
+def group_init(x, groups_list, seuil=0.001, s=None, c_max=None, min_cells=None):
     """
     Initialization of the mixture from labelled groups of cells (times, cell types): for each
     labelling, one NB shape per group with a common rate (infer_kinetics_temporal, rate at most c_max), small groups
-    left out (large_groups); the labelling whose extreme modes are the most separated
-    (nb_separation) is kept.
+    left out (large_groups; min_cells: groups of fewer cells only); the labelling whose extreme modes are the most
+    separated (nb_separation) is kept.
     Returns (kmin, kmax, c, separation, index of the labelling kept, modes of its groups).
     """
     best = None
     for i, groups in enumerate(groups_list):
         if groups is None:
             continue
-        keep = large_groups(groups)
+        if min_cells is None:
+            keep = large_groups(groups)
+        else:
+            _, inv, cnt = np.unique(groups, return_inverse=True, return_counts=True)
+            keep = (cnt >= int(min_cells))[inv]
         if len(np.unique(groups[keep])) <= 1:
             continue
         a, b = infer_kinetics_temporal(x[keep], groups[keep], seuil=seuil, max_iter=1e5,
@@ -227,11 +232,13 @@ def group_init(x, groups_list, seuil=0.001, s=None, c_max=None):
 
 def high_mode_bound(x, vect_t, pct):
     """Upper bound of the mean of the high mode, x the counts at the reference depth: the value above which lie the pct %
-    highest cells, at the time where it is the highest (large_groups; the same value on the non-zero cells if it is 0).
+    highest cells, at the time where it is the highest (times of at least MIN_GROUP_CELLS cells, whatever their share:
+    many timepoints each hold a small share; the same value on the non-zero cells if it is 0).
     A high mode above it would hold less than about pct % of the cells at every time: the tail of the distribution."""
     t = np.asarray(vect_t)
-    keep = large_groups(t)
-    bound = max(np.percentile(x[t == u], 100 - pct) for u in np.unique(t[keep] if keep.any() else t))
+    times, counts = np.unique(t, return_counts=True)
+    big = times[counts >= MIN_GROUP_CELLS]
+    bound = max(np.percentile(x[t == u], 100 - pct) for u in (big if len(big) else times))
     return float(bound if bound > 0 else np.percentile(x[x > 0], 100 - pct))
 
 
@@ -254,17 +261,23 @@ def initialisation_cells(vect_t, n_cells=None, strata=None):
                            for i in idx])
 
 
-def initial_modes(x, vect_t, n_modes, vect_celltypes=None, seuil=0.01, s=None, c_max=None):
+def initial_modes(x, vect_t, n_modes, vect_celltypes=None, seuil=0.01, s=None, c_max=None, product_min_cells=None):
     """
     Starts {K: (ks (K,), c)} of the mixture of one gene for each number of modes K in n_modes. Extreme modes of the
     labelling (times or cell types) whose extreme modes are the most separated (group_init: one NB per group, common
     rate c at most c_max), else of all the times; central modes evenly spaced, for three modes the mode of a group the
     closest to their middle (intermediate_position); modes whose means do not differ by one count are moved apart to
-    quantiles of the counts. s: depth factors (parameters at the reference depth).
+    quantiles of the counts. s: depth factors (parameters at the reference depth). product_min_cells (with cell types):
+    the groups (time, cell type) of at least that many cells instead, the times or the cell types if none separates.
     """
     x = np.asarray(x)
     xr = x if s is None else x / s
-    init = group_init(x, [vect_t, vect_celltypes], seuil, s, c_max=c_max)
+    init = None
+    if product_min_cells is not None and vect_celltypes is not None:
+        prod = np.char.add(np.char.add(np.asarray(vect_t).astype(str), '|'), np.asarray(vect_celltypes).astype(str))
+        init = group_init(x, [prod], seuil, s, c_max=c_max, min_cells=product_min_cells)
+    if init is None:
+        init = group_init(x, [vect_t, vect_celltypes], seuil, s, c_max=c_max)
     if init is None:
         a, c = infer_kinetics_temporal(x, vect_t, seuil=seuil, max_iter=1e5, s=s, c_max=c_max)
         kmin, kmax, groups = np.min(a), np.max(a), None
@@ -323,7 +336,8 @@ def nb_logpmf_vectorized(x, ks, c, s=None):
     ----------
     x  : (N,)   observations (integer counts)
     ks : (K,)   shape parameters
-    c  : float  dispersion parameter for the gene (shared across components)
+    c  : float  dispersion parameter for the gene (shared across components), or (K,) rates per component
+         (dispersion per mode): ks are then the means times the rate of the highest component, NB(ks_k c_k / c_top, c_k)
 
     Returns
     -------
@@ -331,13 +345,18 @@ def nb_logpmf_vectorized(x, ks, c, s=None):
     """
     x  = np.asarray(x).reshape(-1)
     ks = np.clip(np.asarray(ks).reshape(-1), 1e-8, 1e5)
-    c  = float(np.clip(c, 1e-8, 1e5))
+    if np.ndim(c):  # rates per component: shapes ks c_k / c_top, means ks / c_top kept
+        c = np.clip(np.asarray(c, dtype=float).reshape(-1), 1e-8, 1e5)
+        ks = ks * c / c[np.argmax(ks)]
+        c = c[None, :]
+    else:
+        c = float(np.clip(c, 1e-8, 1e5))
 
     X  = x[:, None]                         # (N, 1)
     K  = ks[None, :]                        # (1, K)
 
-    ln_c: np.ndarray[Any, np.dtype[Any]]   = np.log(c + EPS)               # scalar
-    ln_1pc: np.ndarray[Any, np.dtype[Any]] = np.log(1.0 + c + EPS)         # scalar
+    ln_c: np.ndarray[Any, np.dtype[Any]]   = np.log(c + EPS)               # scalar, or (1, K)
+    ln_1pc: np.ndarray[Any, np.dtype[Any]] = np.log(1.0 + c + EPS)         # scalar, or (1, K)
     if s is not None and burst_frequency():  # NB(k s_i, c): shape k s_i per cell
         K = K * np.asarray(s, dtype=float).reshape(-1, 1)
     elif s is not None:  # NB(k, c / s_i): rate c / s_i per cell
@@ -378,6 +397,85 @@ def grid_weights_update(counts, alpha=GRID_ALPHA, alpha_ext=GRID_ALPHA_EXT):
     prior[[0, -1]] += alpha_ext
     w = counts + prior
     return w / w.sum(axis=-1, keepdims=True)
+
+
+def group_of(groups, labels):
+    """Index (n_groups,) of the label of each group of cells (groups nested in the labels; both sorted as np.unique)."""
+    _, g = np.unique(np.asarray(groups), return_inverse=True)
+    _, t = np.unique(np.asarray(labels), return_inverse=True)
+    out = np.zeros(g.max() + 1, dtype=int)
+    out[g] = t
+    return out
+
+
+def shrink_center(P, g_type, alpha):
+    """Centre (n_groups, L) of the prior of the weights of groups of cells (a cell type at a time) from their pooled masses
+    P (n_groups, L) (expected counts, or weights x cells): the weights of their cell type over all the times (MAP of its
+    pooled masses, pulled towards the weights of all the cells by alpha cells)."""
+    pooled = np.zeros((int(g_type.max()) + 1, P.shape[1]))
+    np.add.at(pooled, g_type, P)
+    return grid_weights_update(pooled + float(alpha) * grid_weights_update(P.sum(axis=0)))[g_type]
+
+
+def shrunk_weights(counts, g_type, alpha):
+    """MAP weights (n_groups, L) of groups of cells (a cell type at a time) from their expected counts (n_groups, L):
+    Dirichlet prior of the grid plus alpha cells at the weights of their cell type (shrink_center), so that a group of a
+    few cells takes the weights of its type and a large one its own."""
+    return grid_weights_update(counts + float(alpha) * shrink_center(counts, g_type, alpha))
+
+
+def shrunk_log_prior(Mw, g_type, n_g, alpha):
+    """Log prior term of the shrinkage of the group weights Mw (n_groups, L): alpha times their centre (shrink_center of
+    the weights times the cells n_g of the groups) against their log weights."""
+    C = shrink_center(Mw * n_g[:, None], g_type, alpha)
+    return float(alpha) * float(np.sum(C * np.log(np.maximum(Mw, 1e-300))))
+
+
+# Purity of the groups at which half of the missing information is credited (smooth exemption of pure groups)
+PURE_HALF = 0.9
+REGULATOR_INFORMATION_FILE = 'regulator_information.csv'
+
+
+def regulator_information(proba, groups, active=None):
+    """
+    Individual information of the counts of each gene on its level, beyond the weights of the group of each cell.
+    Raw: 1 - mean entropy of the posteriors / mean entropy of the weights of their groups (mean posterior of the cells
+    of each group), in [0, 1] by Jensen: 0 when the counts only inform the proportions of the groups, 1 when they set
+    the level of each cell. Purity of the groups: 1 - mean entropy of their weights / log(levels). Information =
+    1 - (1 - raw)(1 - purity^gamma), gamma = log(1/2) / log(PURE_HALF): pure groups leave nothing to sort, the score
+    goes smoothly to 1 as purity -> 1 (half of the missing information credited at PURE_HALF).
+    proba (N, G, L) posteriors, groups (N,) labels, active (N, G) bool or None: means over the cells where the gene is
+    active (select_genes_per_condition). Genes with a single level: 1. Returns (information, raw, purity), each (G,).
+    """
+    proba = np.asarray(proba, dtype=float)
+    _, gi, n_g = np.unique(np.asarray(groups), return_inverse=True, return_counts=True)
+    ent = lambda p: -np.sum(p * np.log(np.where(p > 0, p, 1.0)), axis=-1)
+    gamma = np.log(0.5) / np.log(PURE_HALF)
+    info, raw, purity = (np.ones(proba.shape[1]) for _ in range(3))
+    for j in range(proba.shape[1]):
+        P = proba[:, j, :]
+        w = np.ones(len(P)) if active is None else np.asarray(active[:, j], dtype=float)
+        n_lev = int(np.sum((w[:, None] * P).sum(axis=0) > 0))
+        if n_lev < 2:
+            continue
+        W = np.zeros((len(n_g), P.shape[1]))
+        np.add.at(W, gi, P)
+        h_w = float(np.average(ent(W / n_g[:, None])[gi], weights=w))
+        purity[j] = float(np.clip(1.0 - h_w / np.log(n_lev), 0.0, 1.0))
+        if h_w > 1e-12:  # else one-hot posteriors (Jensen): raw 1
+            raw[j] = float(np.clip(1.0 - np.average(ent(P), weights=w) / h_w, 0.0, 1.0))
+        info[j] = 1.0 - (1.0 - raw[j]) * (1.0 - purity[j] ** gamma)
+    return info, raw, purity
+
+
+def save_regulator_information(out_dir, gene_names, info, raw, purity):
+    """cardamomOT/regulator_information.csv: information (used by the prior), raw information and purity of each gene
+    (regulator_information)."""
+    import os
+    import pandas as pd
+    pd.DataFrame({'gene': list(gene_names), 'information': np.asarray(info, dtype=float),
+                  'information_raw': np.asarray(raw, dtype=float), 'purity': np.asarray(purity, dtype=float)}
+                 ).to_csv(os.path.join(out_dir, REGULATOR_INFORMATION_FILE), index=False)
 
 
 # Transitions between adjacent modes (mixture_transit_nodes): levels regular on the logit scale of sigma, along which a
@@ -506,14 +604,34 @@ def basis_counts(counts, basis):
     return counts @ (basis > 0).T.astype(float)
 
 
-def grid_weights_fixed(x, vect_t, levels, c, s=None, n_em=500, tol=1e-7, transit=0):
+def grid_weights_fixed(x, vect_t, levels, c, s=None, n_em=500, tol=1e-7, transit=0, shrink_types=None, shrink_alpha=0.0):
     """Posteriors (N, L) and MAP weights per time {t: (L,)} of cells under fixed levels (continuous model), with transit
-    transition levels per interval of the training (only the masses of the modes and transitions re-estimated)."""
+    transition levels per interval of the training (only the masses of the modes and transitions re-estimated).
+    shrink_types (N,): vect_t are groups of cells nested in these cell types (a type at a time), their weights pulled
+    towards those of their type (shrunk_weights, shrink_alpha cells), all the groups by one EM."""
     lp = nb_logpmf_vectorized(x, levels, c, s)
     resp, W = np.zeros_like(lp), {}
     lv = np.asarray(levels, dtype=float)
     pos = (lv - lv[0]) / (lv[-1] - lv[0]) if len(lv) > 1 and lv[-1] > lv[0] else np.zeros(len(lv))
     basis, groups = grid_basis(pos, int(transit or 0))
+    if shrink_types is not None and shrink_alpha > 0:
+        labels, gi = np.unique(np.asarray(vect_t), return_inverse=True)
+        g_type = group_of(vect_t, shrink_types)
+        onehot = csr_matrix((np.ones(len(gi)), (gi, np.arange(len(gi)))), shape=(len(labels), len(gi)))
+        L = np.exp(lp - lp.max(axis=1, keepdims=True))
+        m = np.full((len(labels), len(basis)), 1.0 / len(basis))
+        w = basis_weights(m, basis, groups)
+        for _ in range(n_em):
+            post = L * w[gi]
+            post /= post.sum(axis=1, keepdims=True)
+            m = shrunk_weights(basis_counts(onehot @ post, basis), g_type, shrink_alpha)
+            w_new = basis_weights(m, basis, groups)
+            done = np.max(np.abs(w_new - w)) < tol
+            w = w_new
+            if done:
+                break
+        post = L * w[gi]
+        return post / post.sum(axis=1, keepdims=True), {lab: w[j] for j, lab in enumerate(labels)}
     for t in np.unique(vect_t):
         rows = np.asarray(vect_t) == t
         L = np.exp(lp[rows] - lp[rows].max(axis=1, keepdims=True))
@@ -535,14 +653,16 @@ def grid_weights_fixed(x, vect_t, levels, c, s=None, n_em=500, tol=1e-7, transit
 
 
 def mixture_criterion(x, vect_t, levels, c, weights, s=None, criterion='icl', weights_per_time=False, transit=0,
-                      free_mid=True, span='adjacent'):
+                      free_mid=True, span='adjacent', n_weight_sets=None):
     """
     Selection criterion of a NB mixture of burst frequencies levels (K,), rate c, weights per time {t: (K,)} (or
     common), with transit transition levels per interval between adjacent modes (transit_groups): BIC = -2 loglik +
     p log n, p = min(M, 2) + 1 + (M - 1) + M - 2, M modes (k_low, k_high, c; the masses of the modes, counted once since
     the weights of the times are pulled together by their Dirichlet prior, or once per time with weights_per_time; the
     positions of the M - 2 central modes, unless fixed: free_mid = False); the transitions cost nothing (always there,
-    nearly empty for a gene that does not switch: they must not penalise its modes); ICL (Biernacki, Celeux and
+    nearly empty for a gene that does not switch: they must not penalise its modes), + 1 with rates c per level
+    (n_weight_sets: number of weight sets counted with weights_per_time, default the labels of vect_t)
+    (dispersion per mode, fit_grid_mixture fit_delta); ICL (Biernacki, Celeux and
     Govaert 2000) = BIC + 2 entropy of the posteriors of the modes and transitions (span 'extremes': the transitions as
     one group, see TRANSIT_SPANS), which penalises overlapping levels, so that a gene that
     switches keeps two modes and levels are added only when the counts separate them; 'loglik': -2 loglik alone.
@@ -556,7 +676,7 @@ def mixture_criterion(x, vect_t, levels, c, weights, s=None, criterion='icl', we
     lj = nb_logpmf_vectorized(x, levels, c, s) + np.log(np.maximum(W, 1e-300))
     le = logsumexp(lj, axis=1, keepdims=True)
     post = np.exp(lj - le)
-    n_w = len(np.unique(vt)) if weights_per_time else 1
+    n_w = (int(n_weight_sets) if n_weight_sets else len(np.unique(vt))) if weights_per_time else 1
     groups = transit_groups(K, transit)
     M = (K + int(transit or 0)) // (int(transit or 0) + 1)
     if span == 'extremes' and transit and M > 2:  # one transition group across the central modes
@@ -564,7 +684,7 @@ def mixture_criterion(x, vect_t, levels, c, weights, s=None, criterion='icl', we
         groups = np.unique(groups, return_inverse=True)[1].reshape(-1)
     grouped = post @ np.eye(groups.max() + 1)[groups]
     ent = -np.sum(grouped * np.log(np.maximum(grouped, 1e-300)))
-    p = min(M, 2) + 1 + max(M - 2, 0) * int(free_mid) + (M - 1) * n_w
+    p = min(M, 2) + 1 + max(M - 2, 0) * int(free_mid) + (M - 1) * n_w + int(np.ndim(c) > 0)
     bic = float(-2 * np.sum(le) + p * np.log(len(x)))
     if criterion == 'loglik':
         return float(-2 * np.sum(le)), post
@@ -573,7 +693,8 @@ def mixture_criterion(x, vect_t, levels, c, weights, s=None, criterion='icl', we
 
 def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, n_em=300, tol=1e-8,
                      depth_model=None, c_max=None, n_transit=0, mid=0.5, mean_max=None, free_mid=True,
-                     span='adjacent', accel=True):
+                     span='adjacent', accel=True, fit_delta=False, delta_max_share=0.5, shrink_types=None,
+                     shrink_alpha=0.0):
     """
     Continuous model of the counts of one gene, from the modes of a start (k_low, k_high, c, positions mid of the central
     modes): x ~ NB(k_low + (k_high - k_low) sigma_l, c) at the depth s of the cell (depth_model), with weights per time
@@ -590,7 +711,13 @@ def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, 
     n_transit), or None for a constant gene. depth_model: set in the process that runs the fit (parallel workers),
     None: current setting. c_max: cap of the rate c (dispersion_max), None: 1 / seuil. The EM (at most n_em steps) stops
     when its objective (log-likelihood + log prior of the masses) moves by less than tol (relative); accel: EM
-    accelerated by SQUAREM (same fixed points), else plain EM.
+    accelerated by SQUAREM (same fixed points), else plain EM. fit_delta: dispersion per mode, rates
+    c_l = c e^{delta (1 - sigma_l)} (c that of the high mode, the means k_l / c unchanged, the frequencies
+    k_l e^{delta (1 - sigma_l)}), 0 <= delta <= delta_max_share log(k_high / k_low) (bursts at least as large in the high
+    mode, the frequency carrying at least 1 - delta_max_share of the change of the level) and the rates within
+    [seuil, c_max]; c is then returned per level (L,). shrink_types (N,): vect_t are groups of cells nested in these
+    cell types (a type at a time), their weights pulled towards those of their type over all the times (shrunk_weights,
+    shrink_alpha cells).
     """
     if depth_model is not None:
         set_depth_model(depth_model)
@@ -602,7 +729,8 @@ def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, 
     free_mid = J > 0 and free_mid
     span = span if J > 0 and n_transit else 'adjacent'
     mid = central_starts(mid, n_grid)
-    sig_of = lambda th: transit_levels(n_grid, n_transit, th[3:] if free_mid else logit(mid))
+    sig_of = lambda th: transit_levels(n_grid, n_transit, th[3:3 + J] if free_mid else logit(mid))
+    i_d = 3 + J * int(free_mid)  # index of lambda = delta / log(k_high / k_low) (fit_delta)
     n_lev = len(sig_of(np.r_[0.0, 0.0, 0.0, logit(mid)])[0])
     groups = transit_groups(n_lev, n_transit)
     times, t_cell = np.unique(np.asarray(vect_t), return_inverse=True)
@@ -616,9 +744,33 @@ def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, 
     vals, xi = np.unique(X[:, 0], return_inverse=True)
     vals, xi = vals[:, None], xi.reshape(-1)
 
+    def delta_of(th):
+        """delta of the rates per level and its gradient (len(th),): lambda log(k_high / k_low), within the bounds
+        [seuil, c_max] of the lowest rate (0 without fit_delta)."""
+        g = np.zeros(len(th))
+        if not fit_delta:
+            return 0.0, g
+        lam, lr = th[i_d], np.logaddexp(th[0], th[1]) - th[0]
+        d, lo_d, hi_d = lam * lr, np.log(seuil) - th[2], np.log(c_hi) - th[2]
+        if d > hi_d or d < lo_d:
+            g[2] = -1.0
+            return (hi_d if d > hi_d else lo_d), g
+        w = expit(th[1] - th[0])  # dk / (kl + dk)
+        g[0], g[1], g[i_d] = -lam * w, lam * w, lr
+        return d, g
+
     def terms(th, grad=False):
         kl, dk, cc = np.exp(th[:3])
         sg, dsg = sig_of(th)
+        if fit_delta:  # rates per level c e_l, frequencies (kl + dk sigma_l) e_l
+            e = np.exp(delta_of(th)[0] * (1.0 - sg))
+            K = ((kl + dk * sg) * e)[None, :]
+            r = np.maximum(K * su, 1e-12) if bf else np.maximum(K, 1e-12)
+            rate = cc * e[None, :] / (1.0 if bf else su)
+            gam = gammaln(X + r) - gammaln(r) if bf else (gammaln(vals + r) - gammaln(r))[xi]
+            lp = gam - lgx + r * np.log(rate) - (X + r) * np.log1p(rate)
+            dpsi = None if not grad else (psi(X + r) - psi(r) if bf else (psi(vals + r) - psi(r))[xi])
+            return lp, dpsi, r, rate, kl, dk, cc, sg, dsg
         K = (kl + dk * sg)[None, :]
         if bf:  # shapes k s_i per cell
             r = np.maximum(K * su, 1e-12)
@@ -632,6 +784,18 @@ def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, 
 
     def neg_ll(th, R):
         lp, dpsi, r, rate, kl, dk, cc, sg, dsg = terms(th, grad=True)
+        if fit_delta:  # gradients through the shapes r and the rates per (row, level)
+            d, gd = delta_of(th)
+            e = np.exp(d * (1.0 - sg))
+            A = -R * (dpsi + np.log(rate) - np.log1p(rate))  # d(-ll) / d r
+            Bq = -R * (r - (X + r) * rate / (1 + rate))       # d(-ll) / d log rate
+            Ae = A * e[None, :] * (su if bf else 1.0)         # d(-ll) / d (kl + dk sigma)
+            Ar = A * r
+            grad = np.r_[np.sum(Ae) * kl, np.sum(Ae * sg) * dk, np.sum(Bq)]
+            if free_mid:  # sigma moves the frequencies and the rates
+                grad = np.r_[grad, (np.sum(Ae, axis=0) * dk - d * np.sum(Ar + Bq, axis=0)) @ dsg]
+            grad = np.r_[grad, 0.0] + np.sum((Ar + Bq) * (1.0 - sg)) * gd
+            return -np.sum(R * lp), grad
         dK = -R * (dpsi + np.log(rate) - np.log1p(rate)) * (su if bf else 1.0)
         drate = -R * (r / rate - (X + r) / (1 + rate)) * (1.0 if bf else 1.0 / su)
         grad = [np.sum(dK) * kl, np.sum(dK * sg) * dk, np.sum(drate) * cc]
@@ -646,7 +810,7 @@ def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, 
     def m_step_objective(R):
         """neg_ll at fixed posteriors R. Shapes shared by the cells: from sufficient statistics (posteriors per distinct
         count and level, R.T @ terms of the rate per row), without any (rows x levels) special function."""
-        if bf:
+        if bf or fit_delta:
             return lambda th: neg_ll(th, R)
         RV, Rrow = to_vals @ R, R.sum(axis=1)
         RX, cst = Rrow * Xf, float(Rrow @ lgx[:, 0])
@@ -672,6 +836,9 @@ def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, 
     if free_mid:
         th = np.r_[th, logit(mid)]
         bounds += [tuple(logit(MIDDLE_POS_BOUNDS))] * J
+    if fit_delta:  # lambda = delta / log(k_high / k_low), from the shared rate
+        th = np.r_[th, 0.0]
+        bounds += [(0.0, float(delta_max_share))]
     log_max = None if mean_max is None else np.log(mean_max)
 
     def on_bound(t):
@@ -691,6 +858,15 @@ def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, 
     prior = np.full(len(basis0), GRID_ALPHA)  # Dirichlet prior of the masses (grid_weights_update)
     prior[[0, -1]] += GRID_ALPHA_EXT
     lo, hi = np.array(bounds).T
+    shrink = shrink_types is not None and shrink_alpha > 0  # group masses pulled towards those of their cell type
+    if shrink:
+        g_type = group_of(vect_t, shrink_types)
+        n_g = np.bincount(ti, weights=mult, minlength=len(times)).astype(float)
+    masses_of = (lambda cnt: shrunk_weights(cnt, g_type, shrink_alpha)) if shrink else grid_weights_update
+
+    def log_prior(Mw):
+        lp_ = float(np.sum(prior * np.log(np.maximum(Mw, 1e-300))))
+        return lp_ + shrunk_log_prior(Mw, g_type, n_g, shrink_alpha) if shrink else lp_
 
     def e_step(t, Mw):
         """Posteriors (rows x levels, x multiplicities), basis, objective of the EM (log-likelihood + log prior of the
@@ -699,13 +875,13 @@ def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, 
         lj = terms(t)[0] + np.log(np.maximum(basis_weights(Mw, b, groups, span)[ti], 1e-300))
         le = logsumexp(lj, axis=1, keepdims=True)
         ll = float(np.sum(le[:, 0] * mult))
-        return np.exp(lj - le) * mult[:, None], b, ll + float(np.sum(prior * np.log(np.maximum(Mw, 1e-300)))), ll
+        return np.exp(lj - le) * mult[:, None], b, ll + log_prior(Mw), ll
 
     def project(t):
         """Central modes in increasing order; floor of the low level, as in the initialization: k_low >= min(c / 2,
         k_high / 100), k_high kept."""
         if free_mid:
-            t[3:] = np.sort(t[3:])
+            t[3:3 + J] = np.sort(t[3:3 + J])
         kl, dk, cc = np.exp(t[:3])
         floor = min(cc / 2, (kl + dk) / 100)
         if kl < floor:
@@ -723,7 +899,7 @@ def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, 
         """Masses (MAP) and parameters (L-BFGS; SLSQP with the bound of the high mode and the floor of the low level if
         the free solution breaks them) from the posteriors of the E-step E."""
         R, b = E[0], E[1]
-        Mw = grid_weights_update(basis_counts(np.stack([R[ti == j].sum(axis=0) for j in range(len(times))]), b))
+        Mw = masses_of(basis_counts(np.stack([R[ti == j].sum(axis=0) for j in range(len(times))]), b))
         obj = m_step_objective(R)
         t1 = minimize(obj, t, jac=True, method='L-BFGS-B', bounds=bounds).x
         cons = []
@@ -795,8 +971,10 @@ def fit_grid_mixture(x, vect_t, k_low, k_high, c, s=None, seuil=0.01, n_grid=2, 
     kl, dk, cc = np.exp(th[:3])
     if not (np.all(np.isfinite([kl, dk, cc])) and dk > 0):
         return None
-    levels = kl + dk * sig_of(th)[0]
+    sg = sig_of(th)[0]
+    levels = kl + dk * sg
+    cc = cc * np.exp(delta_of(th)[0] * (1.0 - sg)) if fit_delta else float(cc)  # rates per level (fit_delta)
     weights = {t: W[j] for j, t in enumerate(times)}
     lj = nb_logpmf_vectorized(x, levels, cc, s) + np.stack([np.log(weights[t]) for t in np.asarray(vect_t)])
     resp = np.exp(lj - logsumexp(lj, axis=1, keepdims=True))
-    return levels, float(cc), weights, resp, n_transit
+    return levels, cc, weights, resp, n_transit

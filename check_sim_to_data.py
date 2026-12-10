@@ -34,7 +34,7 @@ import sys
 from CardamomOT.run_options import parse_step_options, settings, configure
 import anndata as ad
 from CardamomOT import NetworkModel, plot_data_umap_altogether, plot_data_distrib
-from CardamomOT.inference.integration import nb_cell_parameters
+from CardamomOT.inference.integration import nb_cell_parameters, load_dispersions, dispersion_factor
 from CardamomOT.inference.depth_model import nb_numpy_params
 from CardamomOT.inference.depth import state_depth, simulation_depth
 from CardamomOT.inference.seeding import common_uniforms, common_nb
@@ -117,6 +117,7 @@ def main(argv):
     print("[check_sim_to_data] Loading mixture and simulation parameters...")
     try:
         mixture_parameters = np.load(os.path.join(p, 'cardamomOT', 'mixture_parameters.npy'))
+        c_levels = load_dispersions(os.path.join(p, 'cardamomOT'))  # rates per level (dispersion per mode), if any
         samples_path = os.path.join(p, 'cardamomOT', 'data_samples.npy')
         samples_traj = np.load(samples_path).astype(int) if os.path.exists(samples_path) else None
         
@@ -192,12 +193,14 @@ def main(argv):
     else:
         # Standard mode: sample counts from the NB burst model
         # Same uniforms as the KO/OV draws (check_KOV_to_sim): common random numbers
-        n_nb, p_nb = nb_numpy_params(k1_sim * vect_kon_sim, c_sim, s_sim, model.depth_model)
+        f = dispersion_factor(mixture_parameters, vect_kon_sim, c_levels)  # rate c(sigma) / c_high (1: shared)
+        n_nb, p_nb = nb_numpy_params(k1_sim * vect_kon_sim * f, c_sim * f, s_sim, model.depth_model)
         u = common_uniforms(model._simulation_seed(), n_nb[:, ns:].shape, 14)
         data_sim[1:, :] = common_nb(n_nb[:, ns:], p_nb[:, ns:], u).T
 
     seed = model._simulation_seed()
-    n_nb, p_nb = nb_numpy_params(k1_tr * vect_kon_beta, c_tr, s_tr, model.depth_model)
+    f = dispersion_factor(mixture_parameters, vect_kon_beta, c_levels)
+    n_nb, p_nb = nb_numpy_params(k1_tr * vect_kon_beta * f, c_tr * f, s_tr, model.depth_model)
     data_beta[1:, :] = common_nb(n_nb[:, ns:], p_nb[:, ns:], common_uniforms(seed, n_nb[:, ns:].shape, 15)).T
 
     # Multiome: chromatin of the states. Mixture (beta): levels of the final joint basins of their real cells; network
@@ -220,7 +223,8 @@ def main(argv):
             genes_c = fr.genes_with_regions
             vect_kon_theta = gated_kon(vect_kon_theta, fr.gates(lv_theta, G), genes_c, mixture_parameters, samples_traj)
 
-    n_nb, p_nb = nb_numpy_params(k1_tr * vect_kon_theta, c_tr, s_tr, model.depth_model)
+    f = dispersion_factor(mixture_parameters, vect_kon_theta, c_levels)
+    n_nb, p_nb = nb_numpy_params(k1_tr * vect_kon_theta * f, c_tr * f, s_tr, model.depth_model)
     data_netw_theta[1:, :] = common_nb(n_nb[:, ns:], p_nb[:, ns:], common_uniforms(seed, n_nb[:, ns:].shape, 16)).T
 
     # Depth each model draw was taken at (obs['depth_factor']): the report divides data and draws by it
@@ -305,6 +309,12 @@ def main(argv):
 
         data_prot_traj = np.load(os.path.join(cardamom_dir, 'data_prot.npy'))  # trajectories of fit_network
         _write_states(data_prot_traj[:, ns:], 'prot_traj')
+        # Unitary reference proteins of the refine SDE and of the simulations (same states), when it used them
+        ref_path, ref_out = (os.path.join(cardamom_dir, f) for f in ('data_prot_ref.npy', f'adata_prot_ref_{tag}.h5ad'))
+        if os.path.exists(ref_path) and len(np.load(ref_path)) == len(data_prot_traj):
+            _write_states(np.load(ref_path)[:, ns:], 'prot_ref')
+        elif os.path.exists(ref_out):
+            os.remove(ref_out)
 
         data_prot_simul = np.load(os.path.join(cardamom_dir, 'data_prot_simul.npy'))
         adata_prot_simul = ad.AnnData(X=data_prot_simul[:, ns:])

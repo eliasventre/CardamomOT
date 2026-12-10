@@ -1,29 +1,29 @@
 classifier,version,cell_type,share,recall,n_cells
 ,observed,chromaffin,0.2746031746031746,,346
 random forest,data (cross-validated),chromaffin,0.273015873015873,0.976878612716763,346
-random forest,data permuted within modes,chromaffin,0.25317460317460316,0.9132947976878613,346
-random forest,model draws,chromaffin,0.25873015873015875,0.8988439306358381,346
+random forest,data permuted within modes,chromaffin,0.26825396825396824,0.9710982658959537,346
+random forest,model draws,chromaffin,0.2761904761904762,0.9971098265895953,346
 logistic regression,data (cross-validated),chromaffin,0.2698412698412698,0.9710982658959537,346
-logistic regression,data permuted within modes,chromaffin,0.26587301587301587,0.9277456647398844,346
-logistic regression,model draws,chromaffin,0.2865079365079365,0.9277456647398844,346
+logistic regression,data permuted within modes,chromaffin,0.26904761904761904,0.9739884393063584,346
+logistic regression,model draws,chromaffin,0.276984126984127,0.9971098265895953,346
 ,observed,intermediate,0.11507936507936507,,145
 random forest,data (cross-validated),intermediate,0.11746031746031746,0.9655172413793104,145
-random forest,data permuted within modes,intermediate,0.10952380952380952,0.7448275862068966,145
-random forest,model draws,intermediate,0.09444444444444444,0.6413793103448275,145
+random forest,data permuted within modes,intermediate,0.11984126984126985,1.0,145
+random forest,model draws,intermediate,0.11349206349206349,0.9793103448275862,145
 logistic regression,data (cross-validated),intermediate,0.12063492063492064,0.9862068965517241,145
-logistic regression,data permuted within modes,intermediate,0.09761904761904762,0.7034482758620689,145
-logistic regression,model draws,intermediate,0.08571428571428572,0.6206896551724138,145
+logistic regression,data permuted within modes,intermediate,0.11746031746031746,0.9724137931034482,145
+logistic regression,model draws,intermediate,0.1111111111111111,0.9655172413793104,145
 ,observed,precursors,0.35555555555555557,,448
 random forest,data (cross-validated),precursors,0.3523809523809524,0.9821428571428571,448
-random forest,data permuted within modes,precursors,0.35793650793650794,0.9553571428571429,448
-random forest,model draws,precursors,0.3515873015873016,0.953125,448
+random forest,data permuted within modes,precursors,0.3531746031746032,0.9933035714285714,448
+random forest,model draws,precursors,0.35714285714285715,1.0,448
 logistic regression,data (cross-validated),precursors,0.3547619047619048,0.9888392857142857,448
-logistic regression,data permuted within modes,precursors,0.3595238095238095,0.9665178571428571,448
-logistic regression,model draws,precursors,0.35555555555555557,0.9620535714285714,448
+logistic regression,data permuted within modes,precursors,0.3547619047619048,0.9910714285714286,448
+logistic regression,model draws,precursors,0.35873015873015873,1.0,448
 ,observed,sympathoblasts,0.25476190476190474,,321
 random forest,data (cross-validated),sympathoblasts,0.2571428571428571,0.9844236760124611,321
-random forest,data permuted within modes,sympathoblasts,0.27936507936507937,0.9657320872274143,321
-random forest,model draws,sympathoblasts,0.29523809523809524,0.9501557632398754,321
+random forest,data permuted within modes,sympathoblasts,0.25873015873015875,0.9937694704049844,321
+random forest,model draws,sympathoblasts,0.25317460317460316,0.9906542056074766,321
 logistic regression,data (cross-validated),sympathoblasts,0.25476190476190474,0.9813084112149533,321
-logistic regression,data permuted within modes,sympathoblasts,0.276984126984127,0.9626168224299065,321
-logistic regression,model draws,sympathoblasts,0.2722222222222222,0.9283489096573209,321
+logistic regression,data permuted within modes,sympathoblasts,0.25873015873015875,0.9968847352024922,321
+logistic regression,model draws,sympathoblasts,0.25317460317460316,0.9875389408099688,321

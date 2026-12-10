@@ -37,6 +37,7 @@ Output files:
 """
 import sys; sys.path += ['../']
 import numpy as np
+from CardamomOT.inference.integration import load_dispersions
 from CardamomOT import (NetworkModel as NetworkModel_beta, load_state_growth, read_stimulus_targets, stimulus_target_mask,
                         load_network_array)
 from CardamomOT.inputs import input_dir
@@ -98,6 +99,7 @@ def main(argv):
         model.basal = load_network_array(os.path.join(p, 'cardamomOT', 'basal.npy'))
         model.inter = load_network_array(os.path.join(p, 'cardamomOT', 'inter.npy'))
         model.a = np.load(os.path.join(p, 'cardamomOT', 'mixture_parameters.npy'))
+        model.c_levels = load_dispersions(os.path.join(p, 'cardamomOT'))  # rates per level (dispersion per mode), if any
         model.transit_nodes = np.load(os.path.join(p, 'cardamomOT', 'mixture_transit_nodes.npy'))
         gate_path = os.path.join(p, 'cardamomOT', 'gates_final.npz')  # multiome: gates of the final joint basins
         if os.path.exists(gate_path):
@@ -211,6 +213,10 @@ def main(argv):
     model.stimulus_targets = stimulus_target_mask(read_stimulus_targets(input_dir(p)),
                                                   list(adata.var_names), ns)
     model._apply_stimulus_targets()
+    # Information prior of the regulators, as in fit_network (posteriors of the mixture on the same cells)
+    if model.regulator_information_penalty:
+        model.compute_regulator_information(adata, proba=np.load(os.path.join(p, 'cardamomOT', 'proba_init.npy')))
+    model.ref_network = model.information_prior(model.ref_network)
 
     # ─── LOAD INTER_SIMUL_REF (optional) ────────────────────────────────
     # Data/inter_simul_ref.npy or .csv — used as inter_ref in

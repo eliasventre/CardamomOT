@@ -147,14 +147,16 @@ def gated_targets(tau, gate):
     return np.where(g > GATE_MIN, np.clip(t / np.maximum(g, GATE_MIN), 0.0, 1.0), 0.0)
 
 
-TARGET_ROWS = ('mid', 'u1', 'u2', 'gate')
+TARGET_ROWS = ('mid', 'u1', 'u2', 'gate', 'weight', 'group')
 
 
 class TargetArray(np.ndarray):
     """Sigmoid targets (N,) carrying row arrays (TARGET_ROWS), kept through slices and permutations, so that every
     term and the QUT use those of the target of each row: mid, position of the central mode (ordinal cost; -1: two main modes); u1, u2, warped targets of the ordinal cost (expectations under
     the posteriors of the levels); gate, accessibility of the target in the cell of the row (multiome: the targets are
-    those of sigma, gated_targets, and the gate weighs the row: cost gate x C(sigma, u))."""
+    those of sigma, gated_targets, and the gate weighs the row: cost gate x C(sigma, u)); weight, weight of the row
+    (pairs of the plan, ot_fit_pairs: 1 / K for each of the K pairs of a trajectory state); group, block of the row
+    (the K pairs of a trajectory state), permuted as a whole in the null of the QUT."""
 
     def __array_finalize__(self, obj):
         for k in TARGET_ROWS:
@@ -194,9 +196,60 @@ def _null_start(G, n_samples, ys, yt):
 
 
 def _row_gate(yt):
-    """Weights of the rows of the targets yt: their gates (multiome; 1 without)."""
-    gate = getattr(yt, 'gate', None)
-    return 1.0 if gate is None else np.asarray(gate, dtype=float)
+    """Weights of the rows of the targets yt: their gates (multiome) times their pair weights (ot_fit_pairs); 1
+    without."""
+    gate, wr = getattr(yt, 'gate', None), getattr(yt, 'weight', None)
+    out = 1.0 if gate is None else np.asarray(gate, dtype=float)
+    return out if wr is None else out * np.asarray(wr, dtype=float)
+
+
+def _row_weight(yt, n):
+    """Pair weights (n,) of the rows of the targets yt (ot_fit_pairs; ones without)."""
+    wr = getattr(yt, 'weight', None)
+    return np.ones(n) if wr is None else np.asarray(wr, dtype=float)
+
+
+def _sample_weights(ys, yt, us=None):
+    """Weights of the samples us (default: those of ys) of a fit: their numbers of rows, each row counted with its
+    pair weight (ot_fit_pairs), to the power alpha."""
+    ys = np.asarray(ys)
+    wr = _row_weight(yt, len(ys))
+    return [float(np.sum(wr[ys == s])) ** alpha for s in (np.unique(ys) if us is None else us)]
+
+
+def _null_permutation(rng, groups, yt):
+    """Rows whose targets each row takes in the null of the QUT: a permutation of the rows within each sample (index
+    arrays groups); with blocks (group of yt: the K pairs of the plan of a trajectory state, ot_fit_pairs, not
+    independent observations), the blocks of each sample permuted as a whole, a block taking the targets of another
+    block in turn (cyclically when their sizes differ: states without pairs, at the first time)."""
+    p = np.arange(len(yt))
+    blk = getattr(yt, 'group', None)
+    for idx in groups:
+        if blk is None:
+            p[idx] = rng.permutation(idx)
+            continue
+        _, inv, cnt = np.unique(np.asarray(blk)[idx], return_inverse=True, return_counts=True)
+        rows = idx[np.argsort(inv, kind='stable')]  # rows sorted by block
+        starts = np.r_[0, np.cumsum(cnt)[:-1]]
+        src = rng.permutation(len(cnt))  # block whose targets each block takes
+        b = np.repeat(np.arange(len(cnt)), cnt)
+        k = np.arange(len(rows)) - starts[b]  # rank of each row in its block
+        p[rows] = rows[starts[src][b] + k % cnt[src][b]]
+    return p
+
+
+def _permuted(yt, p):
+    """Targets of the null of the QUT: those of the rows p (with their row arrays), the pair weights and blocks
+    (ot_fit_pairs) staying with the rows."""
+    out = yt[p]
+    if getattr(yt, 'weight', None) is not None:
+        out.weight, out.group = yt.weight, yt.group
+    return out
+
+
+def _n_rows(yt, n):
+    """Number of rows of a fit, each counted with its pair weight (ot_fit_pairs)."""
+    return float(np.sum(_row_weight(yt, n)))
 
 
 def _row_mid(yt, n):
@@ -211,11 +264,10 @@ def _loss_grad_elem(sig, yt, t=None, grad=True):
     with grad its derivative in sigma (None otherwise), in one pass: (loss (n,), grad (n,) or None). With the gates of the rows (multiome), the targets are those of sigma (gated_targets)
     and the gate weighs the row, gate x C(sigma, u): a closed cell gives no information on sigma, an intermediate
     gate a proportional one, at the full resolution of the cost."""
-    gate = getattr(yt, 'gate', None)
-    if gate is not None:
-        ga = np.ascontiguousarray(gate, dtype=float)
-        inner = with_targets(yt)  # the same targets and row arrays, without the gate
-        inner.gate = None
+    if getattr(yt, 'gate', None) is not None or getattr(yt, 'weight', None) is not None:
+        ga = np.ascontiguousarray(np.broadcast_to(_row_gate(yt), np.shape(yt)), dtype=float)  # gates x pair weights
+        inner = with_targets(yt)  # the same targets and row arrays, without the gate and the weight
+        inner.gate = inner.weight = None
         c, d = _loss_grad_elem(sig, inner, t, grad)
         return ga * c, (d * ga if grad else None)
     t0 = np.ascontiguousarray(yt if t is None else t, dtype=float)
@@ -783,7 +835,8 @@ def _end_terms(sigma, yt, d=None, grad=True):
 class PathNodes:
     """
     Flow matching for one target (term of weight weight_flow_matching, the end-state term keeping
-    1 - weight_flow_matching): states of its regulators at nodes drawn uniformly along the interval ending at each row,
+    1 - weight_flow_matching): states of its regulators at the nodes of the interval ending at each row (placed by
+    flow_matching_nodes_position around the mean switch of the state, _fm_fractions),
     nodes (N, Q, K), weights (N, Q + 1) (column 0 for the end state, the row itself, then the nodes: 0 then 1 / Q, or
     1 on the end state for the rows without previous interval), and the kon of the target in force at each node,
     kon (N, Q) (mode of the start state before the switch alpha of the target, of the end state after it);
@@ -841,7 +894,7 @@ def _path_fit(theta_of, basal, ys, us, terms, yt, weights_samples, grad=True, fa
     """
     Flow matching: cross-entropy along the interval, sum_q w_q CE(sigmoid(basal + Y_q theta), yt_q), yt_q the
     target in force at node q (mode of the start state before the switch alpha of the target, of the end state
-    after it; yt for the end state), nodes drawn uniformly over the interval with equal weights: the network
+    after it; yt for the end state), deterministic nodes of the interval (_fm_fractions) with equal weights: the network
     reproduces the switching path of the trajectories. theta_of(s): effective interactions (K,) of sample s.
     factors: weight of each sample of us (None: sum(weights) / weight / len(us)). cache: per-sample blocks of the
     states kept (_block; False when they are rebuilt at each evaluation).
@@ -1076,7 +1129,7 @@ def core_inference(y_samples, y_prot, y_prot_mod, y_target, theta_init, theta_re
       G..G+ns-1 : per-sample basal values
     Returns theta_final of same shape.
     """
-    weights_samples = [np.sum(y_samples == s) ** alpha for s in np.unique(y_samples)]
+    weights_samples = _sample_weights(y_samples, y_target)
 
     X_flat = np.ascontiguousarray(theta_init, dtype=float).copy()   # (G + n_samples,)
     theta_ref_flat = np.ascontiguousarray(theta_ref, dtype=float)
@@ -1319,7 +1372,7 @@ def core_inference_conditions(y_samples, y_prot, y_prot_mod, y_target, theta_ini
     C = int(np.max(cond)) + 1
     w = prior_weight(np.asarray(ref_network, dtype=float))
     us = np.unique(y_samples)
-    weights_samples = [np.sum(y_samples == s) ** alpha for s in us]
+    weights_samples = _sample_weights(y_samples, y_target, us)
 
     init_c = np.asarray(theta_init[:C * G], dtype=float).reshape(C, G)
     ref_c = np.asarray(theta_ref[:C * G], dtype=float).reshape(C, G)
@@ -1377,11 +1430,13 @@ def core_inference_conditions(y_samples, y_prot, y_prot_mod, y_target, theta_ini
 
 ### MIXED MODEL: psi_p = theta_mean + eps_p, eps_p ~ N(delta_ref_p, tau2 / (sd w)^2), one patient = one network condition
 
-def _mixed_weights(y_samples):
+def _mixed_weights(y_samples, y_target=None):
     """Weights of the samples of a fit (weights_samples) and scale m of the data term: the cells of a sample count once,
     up to n_ref = median of the sizes of the samples (no sample is inflated, cells beyond n_ref bring no information).
-    The loss weighs sample s by m c_s, with c_s = min(1, n_ref / n_s) and m = mean(1 / c_s)."""
-    n_s = np.array([np.sum(y_samples == s) for s in np.unique(y_samples)], dtype=float)
+    The loss weighs sample s by m c_s, with c_s = min(1, n_ref / n_s) and m = mean(1 / c_s). Rows counted with their
+    pair weights (ot_fit_pairs)."""
+    wr = _row_weight(y_target, len(y_samples))
+    n_s = np.array([np.sum(wr[y_samples == s]) for s in np.unique(y_samples)], dtype=float)
     c_s = np.minimum(1.0, np.median(n_s) / n_s)
     return list(1.0 / c_s), float(np.mean(1.0 / c_s))
 
@@ -1460,13 +1515,11 @@ def qut_mixed(y_samples, y_prot, y_prot_mod, y_target, ref_network, G, g, n_samp
     rng = np.random.default_rng(1000 * g + len(y_target))
     stats = np.empty(n_perm)
     for k in range(n_perm):
-        p = np.arange(len(y_target))
-        for ind in groups:
-            p[ind] = rng.permutation(ind)
+        p = _null_permutation(rng, groups, y_target)
         ypm = y_prot_mod
         if ypm is not None:
             ypm = ypm.permuted(p)
-        yt = y_target[p]
+        yt = _permuted(y_target, p)
         tot = np.zeros(len(idx))
         for c in conds:
             r = rows_c[c]
@@ -1704,8 +1757,7 @@ def refine_inference(y_samples, y_prot, y_prot_mod, y_target, inter, basal, thet
     inter -= diag
     basal = basal.copy()  # (n_samples,)
 
-    weights_samples = sample_weights if sample_weights is not None else \
-        [np.sum(y_samples == s) ** alpha for s in np.unique(y_samples)]
+    weights_samples = sample_weights if sample_weights is not None else _sample_weights(y_samples, y_target)
 
     X_flat = np.r_[np.ones(G), np.clip(basal, -_basal_bound(G), _basal_bound(G))]
 
@@ -1801,6 +1853,77 @@ def ridge_coefficients(y_prot, ref_network, network_ridge):
     return (prior_weight(ref_network) * sd / span) ** 2
 
 
+_NULL_CHUNK = 1 << 21  # rows x permutations stacked at once by _null_grads (memory of the workers)
+
+
+def _null_rows(yt, src, rows, n):
+    """Targets of the rows `rows` under n permutations stacked (n * len(rows),): those of the rows src with their row
+    arrays, the pair weights and blocks (ot_fit_pairs) staying with the rows (_permuted)."""
+    out = yt[src]
+    if getattr(yt, 'weight', None) is not None:
+        out.weight = np.tile(np.asarray(yt.weight)[rows], n)
+        out.group = None if yt.group is None else np.tile(np.asarray(yt.group)[rows], n)
+    return out
+
+
+def _logit_grad_cols(Y, th, R):
+    """_logit_grad of each column of R (n, m): (K, m), one product for linear inputs."""
+    if isinstance(Y, HerbachArray):
+        return np.stack([_logit_grad(Y, th, np.ascontiguousarray(R[:, j])) for j in range(R.shape[1])], axis=1)
+    return np.asarray(Y).T @ R
+
+
+def _null_grads(perms, ys, yp, ypm, yt, weights_samples, w_fm, basal, th_of, scale_of, sigma, end_weight, G):
+    """
+    Gradients (n_perm, G) w.r.t. the interactions of the QUT null models for the targets permuted by each row of perms
+    (n_perm, N): the data terms of objective_grad / objective_refinement_grad (flow matching, then end state, in their
+    order), the only ones at the null (l_pen 0, no ridge, no distribution term). The inputs and the sigmas do not
+    change with the permutations: computed once, and the derivatives of all the permutations through one product
+    per sample and term. th_of(s): interactions in the logit of sample s; scale_of(s): d theta / d parameter (G,);
+    basal (n_samples,); sigma: end-state sigmas (N,); end_weight(cnt): weight of the end-state term of the cnt-th
+    sample of np.unique(ys).
+    """
+    us = np.unique(ys.ravel())
+    masks = [ys == s for s in us]
+    rows = [np.flatnonzero(m) for m in masks]
+    terms = _path_terms(yp, ypm) if w_fm else []
+    w_tot = np.sum(weights_samples)
+    step = max(1, _NULL_CHUNK // max(1, len(ys) * max(1, len(terms))))
+    out = []
+    for k0 in range(0, len(perms), step):
+        P = np.asarray(perms[k0:k0 + step])
+        n = len(P)
+        srcs = [P[:, r].ravel() for r in rows]  # row whose target each row of the sample takes, per permutation
+        yts = [_null_rows(yt, src, r, n) for src, r in zip(srcs, rows)]
+        dq = np.zeros((G, n))
+        for cnt, s in enumerate(us):  # flow matching (_path_fit)
+            if not terms:
+                break
+            mask, src, s_idx = masks[cnt], srcs[cnt], int(s)
+            ws, th = w_tot / weights_samples[cnt] / len(us), th_of(s_idx)
+            g_th = 0.0
+            for w, Y, tq, gq in terms:
+                w_s, Y_s = w[mask], _block(Y, ys, s, mask)
+                if not np.any(w_s > 0):
+                    continue
+                t_s = None if tq is None else tq[src]
+                yt_q = yts[cnt] if gq is None else with_targets(yts[cnt], gate=gq[src])
+                sig = logistic(basal[s_idx] + _logit(Y_s, th))
+                _, dl = _loss_grad_elem(np.tile(sig, n), yt_q, t_s)
+                tmp = dl.reshape(n, -1) * w_s * sig * (1 - sig)
+                g_th = g_th + _logit_grad_cols(Y_s, th, tmp.T)[:G]
+            dq += w_fm * scale_of(s_idx)[:, None] * g_th * ws
+        for cnt, s in enumerate(us):  # end state (_end_terms)
+            mask, s_idx = masks[cnt], int(s)
+            sig = sigma[mask]
+            _, dl = _loss_grad_elem(np.tile(sig, n), yts[cnt])
+            tmp = dl.reshape(n, -1) * sig * (1 - sig)
+            res = _logit_grad_cols(_block(yp, ys, s, mask), th_of(s_idx), tmp.T)[:G]
+            dq += scale_of(s_idx)[:, None] * res * end_weight(cnt)
+        out.append(dq.T)
+    return np.concatenate(out, axis=0)
+
+
 def qut_garrote(y_samples, y_prot, y_prot_mod, y_target, inter, basal, G, g, n_samples, weight_flow_matching, ref_network,
                 cond=None, level=0.5, n_perm=20, sample_weights=None, hold=None):
     """
@@ -1822,8 +1945,7 @@ def qut_garrote(y_samples, y_prot, y_prot_mod, y_target, inter, basal, G, g, n_s
     if not on.any():
         return 0.0
     kw = dict(inter=inter,
-              weights_samples=sample_weights if sample_weights is not None else
-              [np.sum(y_samples == s) ** alpha for s in np.unique(y_samples)],
+              weights_samples=sample_weights if sample_weights is not None else _sample_weights(y_samples, y_target),
               ys=y_samples, yp=y_prot, diag=diag, G=G, g=h, n_samples=n_samples, l_pen=np.zeros(G),
               weight_flow_matching=weight_flow_matching, cond=cond)
     # Null basals: invariant under within-sample permutations of the target
@@ -1835,16 +1957,16 @@ def qut_garrote(y_samples, y_prot, y_prot_mod, y_target, inter, basal, G, g, n_s
     ys = np.asarray(y_samples).astype(int)
     groups = [np.flatnonzero(ys == s) for s in np.unique(ys)]
     rng = np.random.default_rng(1000 * g + len(y_target) + 1)
-    stats = np.empty(n_perm)
-    for k in range(n_perm):
-        p = np.arange(len(y_target))
-        for idx in groups:
-            p[idx] = rng.permutation(idx)
-        ypm = y_prot_mod
-        if ypm is not None:
-            ypm = ypm.permuted(p)
-        dq = grad_correc(X0, ypm=ypm, yt=y_target[p], **kw)[:G]
-        stats[k] = np.max(w[on] * np.maximum(-dq[on], 0.0))
+    perms = [_null_permutation(rng, groups, y_target) for _ in range(n_perm)]
+    # Gradients of objective_refinement_grad at X0 for every permutation at once (_null_grads)
+    us = np.unique(np.asarray(y_samples).ravel())
+    inter_wd, basal0, ws = inter.copy() * X0[:G] + diag, X0[G:G + n_samples], kw['weights_samples']
+    w_fm = _fm_weight(weight_flow_matching, y_prot_mod)
+    dq = _null_grads(perms, y_samples, y_prot, y_prot_mod, y_target, ws, w_fm, basal0,
+                     lambda s: _of_cond(inter_wd, cond, s), lambda s: _of_cond(inter, cond, s),
+                     _sigma_refinement(basal0, inter_wd, cond, y_prot, y_samples, us),
+                     lambda cnt: (1 - w_fm) * (np.sum(ws) / ws[cnt] / len(us)), G)
+    stats = np.max(w[on] * np.maximum(-dq[:, on], 0.0), axis=1)
     return float(np.quantile(stats, level))
 
 
@@ -1861,7 +1983,7 @@ def qut_penalty(y_samples, y_prot, y_prot_mod, y_target, ref_network, G, g, n_sa
     kw = dict(ys=y_samples, yp=y_prot, G=G, g=g, n_samples=n_samples, theta_ref=np.zeros(G + n_samples),
               ref_network=w, l_pen=0.0, weight_flow_matching=weight_flow_matching, final=0,
               constrain_basal_uniform=constrain_basal_uniform, basal_free_mask=basal_free_mask)
-    kw['weights_samples'] = [np.sum(y_samples == s) ** alpha for s in np.unique(y_samples)]
+    kw['weights_samples'] = _sample_weights(y_samples, y_target)
     # Null basals: invariant under within-sample permutations of the target
     bounds = [(0.0, 0.0)] * G + [(-_basal_bound(G), _basal_bound(G))] * n_samples
     null = dict(kw, ypm=y_prot_mod, yt=y_target)
@@ -1874,17 +1996,22 @@ def qut_penalty(y_samples, y_prot, y_prot_mod, y_target, ref_network, G, g, n_sa
     on = w > 0
     if not on.any():
         return 0.0
-    stats = np.empty(n_perm)
-    for k in range(n_perm):
-        p = np.arange(len(y_target))
-        for idx in groups:
-            p[idx] = rng.permutation(idx)
-        ypm = y_prot_mod
-        if ypm is not None:
-            ypm = ypm.permuted(p)
-        dq = grad_theta(X0, ypm=ypm, yt=y_target[p], **kw)[:G]
-        stats[k] = np.max(np.abs(dq[on]))
+    perms = [_null_permutation(rng, groups, y_target) for _ in range(n_perm)]
+    dq = _null_grads_theta(X0, perms, y_samples, y_prot, y_prot_mod, y_target, kw['weights_samples'], w, G,
+                           weight_flow_matching)
+    stats = np.max(np.abs(dq[:, on]), axis=1)
     return float(np.quantile(stats, level))
+
+
+def _null_grads_theta(X0, perms, ys, yp, ypm, yt, weights_samples, w, G, weight_flow_matching):
+    """Gradients (n_perm, G) of objective_grad (l_pen 0, no ridge) w.r.t. the interactions at X0 for the targets
+    permuted by each row of perms (_null_grads): null models of qut_penalty and qut_conditions."""
+    us = np.unique(np.asarray(ys).ravel())
+    eff, basal = X0[:G] * w, X0[G:]
+    w_fm = _fm_weight(weight_flow_matching, ypm)
+    return _null_grads(perms, ys, yp, ypm, yt, weights_samples, w_fm, basal, lambda s: eff, lambda s: w,
+                       _compute_sigma_per_sample(X0[:G], basal, w, yp, ys, us),
+                       lambda cnt: (1 - w_fm) * np.sum(weights_samples) / weights_samples[cnt] / len(us), G)
 
 
 def qut_conditions(y_samples, y_prot, y_prot_mod, y_target, ref_network, G, g, n_samples, weight_flow_matching, cond, pen,
@@ -1904,10 +2031,10 @@ def qut_conditions(y_samples, y_prot, y_prot_mod, y_target, ref_network, G, g, n
     w = prior_weight(ref_network)
     ys = np.asarray(y_samples).astype(int)
     us = np.unique(ys)
-    weights = [np.sum(ys == s) ** alpha for s in us]
+    weights = _sample_weights(ys, y_target, us)
     omega = np.bincount(cond[us], minlength=C) / len(us)
     rows_c = [np.isin(ys, us[cond[us] == c]) for c in range(C)]
-    w_c = [[np.sum(ys == s) ** alpha for s in us[cond[us] == c]] for c in range(C)]
+    w_c = [_sample_weights(ys, y_target, us[cond[us] == c]) for c in range(C)]
     # Scale of the data term of each condition in the joint objective, relative to fitting it alone
     scale = np.array([np.mean(weights) / np.mean(w_c[c]) if len(w_c[c]) else 0.0 for c in range(C)])
     rho = min(pen, 1.0)
@@ -1928,18 +2055,14 @@ def qut_conditions(y_samples, y_prot, y_prot_mod, y_target, ref_network, G, g, n
     groups = [np.flatnonzero(ys == s) for s in us]
     rng = np.random.default_rng(1000 * g + len(y_target))
     grads = np.zeros((n_perm, C, G))  # d loss / d theta_c at the null, theta units
-    for k in range(n_perm):
-        p = np.arange(len(y_target))
-        for idx in groups:
-            p[idx] = rng.permutation(idx)
-        ypm = y_prot_mod
-        if ypm is not None:
-            ypm = ypm.permuted(p)
-        yt = y_target[p]
-        for c in np.flatnonzero(omega > 0):
-            r = rows_c[c]
-            grads[k, c] = scale[c] * grad_theta(X0, ys=y_samples[r], yp=y_prot[r], ypm=None if ypm is None else ypm[r],
-                                                yt=yt[r], weights_samples=w_c[c], **kw)[:G] * on[c]
+    perms = np.array([_null_permutation(rng, groups, y_target) for _ in range(n_perm)])
+    for c in np.flatnonzero(omega > 0):
+        # Rows of the condition (whole samples: the permutations stay inside), renumbered within them
+        r = rows_c[c]
+        pos = np.cumsum(r) - 1
+        grads[:, c] = scale[c] * _null_grads_theta(
+            X0, pos[perms[:, r]], y_samples[r], y_prot[r], None if y_prot_mod is None else y_prot_mod[r], y_target[r],
+            w_c[c], w, G, weight_flow_matching) * on[c]
     pool = np.max(np.abs(grads.sum(axis=1)), axis=1)  # shared network
     wmax = np.where(w > 0, w, 1.0)
     per_c = np.array([[np.max(np.abs(grads[k, c])[on[c]]) if on[c].any() else 0.0 for c in range(C)]
@@ -2039,7 +2162,7 @@ def _deviance_scale(basal, inter, cond, y_prot, ys, y_target):
     dl = 1e-5
     sig = np.clip(_row_sigma(basal, inter, cond, y_prot, ys), 1e-4, 1 - 1e-4)
     us, inv = np.unique(ys, return_inverse=True)
-    ws = np.array([np.sum(ys == s) ** alpha for s in us], dtype=float)
+    ws = np.array(_sample_weights(ys, y_target, us), dtype=float)
     fac = (np.sum(ws) / ws / len(us))[inv]  # sample weights of the fit
     v = sig * (1 - sig)  # curvature of the cross-entropy in the logit
     den = float(np.sum(fac * np.broadcast_to(_row_gate(y_target), len(ys)) * v))
@@ -2140,7 +2263,7 @@ def _debias_factors(ys, y_prot, y_prot_mod, y_target, inter, basal, G, h, n_samp
     ws (None: as refine_inference): sample weights of the refits. Hessian by central differences of the gradient
     (pseudo-inverse); 1 elsewhere and where the curvature is not positive."""
     if ws is None:
-        ws = [np.sum(ys == s) ** alpha for s in np.unique(ys)]
+        ws = _sample_weights(ys, y_target)
     free_basals = h < G
     diag = np.zeros(inter.shape)
     if h < G:
@@ -2218,7 +2341,7 @@ def bic_prune_gene(y_samples, y_prot, y_target, inter, basal, theta_ref, G, g, n
     inter = np.asarray(inter, dtype=float)
     a = np.abs(inter).reshape(-1, G).max(axis=0) if G else np.zeros(0)
     forced = np.abs(np.asarray(ref_network, dtype=float)) > 1 if ref_network is not None else np.zeros(G, bool)
-    ws = [np.sum(ys == s) ** alpha for s in np.unique(ys)]  # sample weights of the refits
+    ws = _sample_weights(ys, y_target)  # sample weights of the refits
     h = _anchor_edge(a, g, G, seuil_min_network_intensity)  # anchor: the self-regulation, else the basals
     cand = np.array([j for j in range(G) if j != h and not forced[j] and a[j] >= seuil_min_network_intensity], int)
     keep = forced & (a > 0)
@@ -2255,7 +2378,7 @@ def bic_prune_gene(y_samples, y_prot, y_target, inter, basal, theta_ref, G, g, n
         # Data terms of the refit (end state, flow matching, distribution; no prior), per row
         q = objective_refinement_grad(np.r_[np.ones(G), b], it, ws, ys, yp, ypm, y_target, np.zeros_like(it), G, g,
                                       n_samples, np.zeros(G), weight_flow_matching, cond=cond, dist=dist,
-                                      grad=False)[0] / len(ys)
+                                      grad=False)[0] / _n_rows(y_target, len(ys))
         dev = n * np.log(max(q, EPS)) if _MODE == 1 else 2 * n * q
         return dev, len(sel), it, b, np.asarray(sel, dtype=int), thr
 
@@ -2276,7 +2399,7 @@ def bic_prune_gene(y_samples, y_prot, y_target, inter, basal, theta_ref, G, g, n
         chain = sorted([list(grp) for grp in groups] + [[j] for j in pri], key=lambda grp: -a[grp[0]])
         deb_ord = _ordered_bounds(chain, b_max * deb)
         info['ordered'] = (np.flatnonzero(deb_ord < b_max * deb - EPS), deb_ord[deb_ord < b_max * deb - EPS])
-    n = max(float(bic.get('ratio', 1.0)) * len(ys), 2.0)
+    n = max(float(bic.get('ratio', 1.0)) * _n_rows(y_target, len(ys)), 2.0)
     # EBIC of k regulators among K, in the units of the deviance (phi: its scale relative to a log-likelihood)
     phi = _deviance_scale(basal, inter, cond, y_prot, ys, y_target)
     info['scale'] = phi
@@ -2339,7 +2462,7 @@ def importance_gene(y_samples, y_prot, y_target, inter, basal, G, g, n_samples, 
     if not regs.any():
         return imp.reshape(inter.shape)
     us = np.unique(ys)
-    ws = np.array([np.sum(ys == s) ** alpha for s in us], dtype=float)
+    ws = np.array(_sample_weights(ys, y_target, us), dtype=float)
     fac = np.zeros(n_samples)
     fac[us] = np.sum(ws) / ws / len(us)  # sample weights of the fit
     floor = _loss_floor(y_target)
@@ -2361,6 +2484,55 @@ def importance_gene(y_samples, y_prot, y_target, inter, basal, G, g, n_samples, 
     return imp.reshape(inter.shape)
 
 
+def identifiability_gene(y_samples, y_prot, y_target, inter, basal, G, g, n_samples, cond, ridge, ref_network):
+    """
+    Local identifiability of the regulations of target g (Guan et al. 2026, APPEX, Theorem 6: the parameters are
+    identifiable when the map to the data has no flat direction; locally, a non-singular Fisher information):
+    Gauss-Newton curvature of the data term of the network fit in the effective interactions of the candidate
+    regulators (ref_network > 0) at (inter, basal), the basal of each sample profiled out (Schur complement), the rows
+    weighted as in the fit (samples, gates, pair weights), plus the ridge of the fit (ridge (G,), effective values).
+    Per condition c (cond: condition of each sample; one without): z (C, G) = |theta| / its standard error, se (C, G),
+    corr (C, G, G) the correlations of the estimates (near -1: regulators substituting for one another), lam_min (C,)
+    the smallest eigenvalue of the Fisher normalised by its diagonal and flat (C, G) its eigenvector (the flattest
+    combination of the regulations); NaN off the candidates.
+    """
+    ys = np.asarray(y_samples).astype(int)
+    inter = np.asarray(inter, dtype=float)
+    C = 1 if inter.ndim == 1 else inter.shape[0]
+    A = inter.reshape(C, G)
+    cand = np.flatnonzero(prior_weight(ref_network) > 0) if ref_network is not None else np.arange(G)
+    out = dict(z=np.full((C, G), np.nan), se=np.full((C, G), np.nan), corr=np.full((C, G, G), np.nan),
+               lam_min=np.full(C, np.nan), flat=np.full((C, G), np.nan))
+    if not len(cand) or not len(ys):
+        return out
+    us = np.unique(ys)
+    ws = np.array(_sample_weights(ys, y_target, us), dtype=float)
+    fac = np.zeros(n_samples)
+    fac[us] = np.sum(ws) / ws / len(us)  # sample weights of the fit
+    wr = np.broadcast_to(_row_gate(y_target), len(ys))  # gates x pair weights
+    s_cond = np.zeros(n_samples, int) if cond is None else np.asarray(cond)
+    R = np.zeros(len(cand)) if ridge is None else np.asarray(ridge, dtype=float)[cand]
+    for c in range(C):
+        F = np.zeros((len(cand), len(cand)))
+        for s in us:
+            if s_cond[s] != c:
+                continue
+            mask = ys == s
+            Hxx, hbx, hbb = _gn_blocks(basal[s], A[c], _block(y_prot, ys, s, mask, False), weights=fac[s] * wr[mask])
+            hbx = hbx[cand]
+            F += Hxx[np.ix_(cand, cand)] - np.outer(hbx, hbx) / max(hbb, EPS)
+        cov = np.linalg.pinv(F + np.diag(R), hermitian=True)
+        se = np.sqrt(np.maximum(np.diag(cov), EPS))
+        out['se'][c, cand] = se
+        out['z'][c, cand] = np.abs(A[c, cand]) / se
+        out['corr'][c][np.ix_(cand, cand)] = cov / np.outer(se, se)
+        d = np.sqrt(np.maximum(np.diag(F), EPS))
+        lam, vec = np.linalg.eigh(F / np.outer(d, d))
+        out['lam_min'][c] = lam[0]
+        out['flat'][c, cand] = vec[:, 0]
+    return out
+
+
 def main_loop_inference(g, y_samples, y_prot, y_prot_mod, y_kon, theta_init, theta_ref,
                         ks, G, n_samples, ref_network,
                         weight_flow_matching=.5, final=0,
@@ -2370,7 +2542,7 @@ def main_loop_inference(g, y_samples, y_prot, y_prot_mod, y_kon, theta_init, the
                         qut_level=0.5, qut_n_perm=20, network_ridge=20.0, network_relaxed=False, dist=None,
                         thresh_prior=None, mixed=None, network_cost='ce',
                         ordinal_mid=None, ordinal_u=None, row_gate=None, max_bound=2.0, bic_prune=None, debias=None, importance=False,
-                        regulator_cap=None):
+                        regulator_cap=None, row_weight=None, row_group=None, identifiability=False):
     """
     Joint inference (inter + per-sample basal) for a single gene g. max_bound: bound of the corrections of the
     refinement (refine_inference). Anchor of the scale of the refinement, of the garrote QUT and of the refits of the
@@ -2387,6 +2559,8 @@ def main_loop_inference(g, y_samples, y_prot, y_prot_mod, y_kon, theta_init, the
     (corrections up to 1). The path refits and deviances keep the flow-matching and distribution terms of the fit.
     importance: no fit, theta_init is the network whose regulations are scored (importance_gene); a sixth element is
     returned, dict(importance=(G,) or (C, G)).
+    identifiability: no fit, the local identifiability of the regulations of theta_init (identifiability_gene); a sixth
+    element is returned, dict(identifiability=its dict).
     network_cost: data term of the fit, 'ce' (cross-entropy), 'euclidean' (2 (sigma - target)^2) or 'ordinal'
     (ordinal_cost, central mode of each sample in ordinal_mid (n_samples,) or (1,)), QUT included.
     ordinal_u: (u1, u2) (N,) warped targets of the ordinal cost of the rows (soft targets: their expectations under
@@ -2394,6 +2568,9 @@ def main_loop_inference(g, y_samples, y_prot, y_prot_mod, y_kon, theta_init, the
     row_gate (N,) or None (multiome): gate of the target in the cell of each row; the targets become those of sigma
     (gated_targets), each row of cost gate x C(sigma, u) (the nodes of y_prot_mod at their own gates), a sample
     without open row or with a constant target on them single-mode.
+    row_weight (N,) or None: weight of each row and of its nodes (ot_fit_pairs: 1 / K for each of the K pairs of the
+    plan of a trajectory state); the samples, the EBIC and the importances count the rows with their weights.
+    row_group (N,) or None: block of each row (the K pairs of a trajectory state), permuted as a whole by the QUT.
     mixed: (tau2, tau2_basal) of the mixed model (core_inference_mixed), with cond = patient of each sample; replaces
     condition_pen, constrain_basal_uniform and alpha, and adds the statistics of its variances as a sixth element.
     dist: DistTerm of the end-state term (weight_network_distribution) or None; the sparsity levels (QUT) are those of
@@ -2443,6 +2620,8 @@ def main_loop_inference(g, y_samples, y_prot, y_prot_mod, y_kon, theta_init, the
         y_target = with_targets(y_target, mid=mid, u1=u1, u2=u2)
     if row_gate is not None:
         y_target = with_targets(y_target, gate=row_gate)
+    if row_weight is not None:
+        y_target = with_targets(y_target, weight=row_weight, group=row_group)
     if y_prot_mod is not None:  # targets in force at the flow-matching nodes
         lo, hi = np.asarray(kb[..., 0]), np.asarray(kb[..., 1])  # scalars, or one per row (per-sample mixtures)
         lo, hi = (lo[:, None], hi[:, None]) if lo.ndim else (lo, hi)
@@ -2514,6 +2693,13 @@ def main_loop_inference(g, y_samples, y_prot, y_prot_mod, y_kon, theta_init, the
         if act is not None and cond is not None:
             imp = imp * act
         return basal0, inter0, basal0, inter0, None, dict(importance=imp)
+    if identifiability:
+        # No fit: Fisher information of the regulations of the given network
+        inter0 = inter_eff.reshape((G,) if cond is None else (C, G))
+        basal0 = theta_init[n_rows:n_rows + n_samples].copy()
+        info = identifiability_gene(y_samples, y_prot, y_target, inter0, basal0, G, g, n_samples, cond,
+                                    _edge_ridge(common['ridge'], ref_network, G), ref_network)
+        return basal0, inter0, basal0, inter0, None, dict(identifiability=info)
     if bic_prune is not None and not bic_prune.get('fit'):
         # No fit: the given network pruned (a first fit with bic_prune['core'], whose path replaces the refinement)
         inter0 = inter_eff.reshape((G,) if cond is None else (C, G))
@@ -2532,7 +2718,7 @@ def main_loop_inference(g, y_samples, y_prot, y_prot_mod, y_kon, theta_init, the
 
     sample_weights, mixed_stats = None, None
     if mixed is not None:
-        sample_weights, m = _mixed_weights(y_samples)
+        sample_weights, m = _mixed_weights(y_samples, y_target)
         theta, mixed_stats = core_inference_mixed(
             y_samples, y_prot, y_prot_mod, y_target, theta_init, theta_ref, ref_network, G, g, n_samples, cond,
             mixed[0], mixed[1], sample_weights, m, weight_flow_matching=common['weight_flow_matching'],
@@ -2616,7 +2802,7 @@ def _fit_flat_basals(basal, inter, flat, ys, Y, yt, g, cond, bound):
             mask = mask & (np.asarray(gate, dtype=float) > GATE_MIN)
             if not mask.any():
                 continue
-        wr = 1.0 if gate is None else np.asarray(gate, dtype=float)[mask]
+        wr = np.broadcast_to(_row_gate(yt), len(ys))[mask]  # gates x pair weights
         th = np.asarray(_of_cond(inter, cond, s), dtype=float)
         # Constant target 0 or 1 has no finite optimum: clip it so that the basal saturates at FLAT_TARGET_TOL
         yt_s = np.clip(np.asarray(yt, dtype=float)[mask], FLAT_TARGET_TOL, 1 - FLAT_TARGET_TOL)
@@ -2650,6 +2836,27 @@ def signed_floor(ref_network, floor):
     """
     ref_network = np.asarray(ref_network, dtype=float)
     return np.where(ref_network < 0, -1.0, 1.0) * np.maximum(np.abs(ref_network), floor)
+
+
+INFORMATION_FLOOR = 0.05  # smallest factor of the information prior: a penalty, never a removal
+
+
+def information_factors(info, ref):
+    """Factor of the outgoing edges of each gene: min(1, information / ref), at least INFORMATION_FLOOR; 1 if ref <= 0."""
+    info = np.asarray(info, dtype=float)
+    return np.ones_like(info) if float(ref) <= 0 else np.clip(info / float(ref), INFORMATION_FLOOR, 1.0)
+
+
+def information_prior(ref_network, factors, ns):
+    """
+    ref_network times the information prior: row ns + j (outgoing edges of gene j) times factors[j] on the soft weights
+    (|v| <= 1); self-loops, stimulus rows and columns and signed priors (|v| > 1) unchanged.
+    """
+    R = np.array(ref_network, dtype=float)
+    F = np.ones_like(R)
+    F[ns:, ns:] = np.asarray(factors, dtype=float)[:, None]
+    np.fill_diagonal(F, 1.0)
+    return np.where(np.abs(R) <= 1.0, R * F, R)
 
 
 def active_regulators(ref_network, inter_ref=None, hard_forcing_ref=False):
@@ -2704,7 +2911,8 @@ class PathProt:
 
 def _infer_gene(g_tgt, G, active_src, y_samples, yp, ypm, y_kon_g, ti_g, tr_g,
                 ks_g, n_samples, rn, free_mask_g, gene_kw, cond=None, act=None,
-                act_tgt=None, dist=None, thresh_prior=None, ordinal_u=None, row_gate=None):
+                act_tgt=None, dist=None, thresh_prior=None, ordinal_u=None, row_gate=None, row_weight=None,
+                row_group=None):
     """
     Network inference for one target gene (worker task of inference_network).
     yp / ypm / rn are already restricted to the active regulators active_src
@@ -2724,7 +2932,7 @@ def _infer_gene(g_tgt, G, active_src, y_samples, yp, ypm, y_kon_g, ti_g, tr_g,
         return main_loop_inference(
             g_tgt, y_samples, yp, ypm, y_kon_g, ti_g, tr_g, ks_g, G, n_samples, rn,
             basal_free_mask=free_mask_g, cond=cond, dist=dist, thresh_prior=thresh_prior, ordinal_u=ordinal_u,
-            row_gate=row_gate, **mask_kw, **gene_kw,
+            row_gate=row_gate, row_weight=row_weight, row_group=row_group, **mask_kw, **gene_kw,
         )
 
     # Sparse path: sub-select to K_g active regulators. K_g == 0: no interaction
@@ -2742,7 +2950,7 @@ def _infer_gene(g_tgt, G, active_src, y_samples, yp, ypm, y_kon_g, ti_g, tr_g,
         g_sub, y_samples, yp, ypm, y_kon_g, theta_init_sub, theta_ref_sub,
         ks_g, K_g, n_samples, rn,
         basal_free_mask=free_mask_g, cond=cond, dist=dist, thresh_prior=thresh_prior, ordinal_u=ordinal_u,
-        row_gate=row_gate, **mask_kw, **gene_kw,
+        row_gate=row_gate, row_weight=row_weight, row_group=row_group, **mask_kw, **gene_kw,
     )
     basal_r, inter_sub_r, basal_tmp_r, inter_tmp_sub_r, thr_sub = out[:5]
 
@@ -2757,6 +2965,16 @@ def _infer_gene(g_tgt, G, active_src, y_samples, yp, ypm, y_kon_g, ti_g, tr_g,
         thr_full = np.full(G, np.nan)
         thr_full[active_src] = thr_sub
     extra = out[5:]
+    if gene_kw.get('identifiability'):  # in the full indices (NaN off the active regulators and without any fit)
+        info = dict(extra[0])['identifiability'] if extra and extra[0] is not None else None
+        Cn = C if info is None else info['z'].shape[0]
+        full = dict(z=np.full((Cn, G), np.nan), se=np.full((Cn, G), np.nan), corr=np.full((Cn, G, G), np.nan),
+                    lam_min=np.full(Cn, np.nan) if info is None else info['lam_min'], flat=np.full((Cn, G), np.nan))
+        if info is not None:
+            for k in ('z', 'se', 'flat'):
+                full[k][:, active_src] = info[k]
+            full['corr'][:, active_src[:, None], active_src[None, :]] = info['corr']
+        return (basal_r, inter_full, basal_tmp_r, inter_tmp_full, thr_full, dict(identifiability=full))
     if gene_kw.get('bic_prune') is not None or gene_kw.get('importance'):  # info in the full indices
         info = None if not extra else dict(extra[0])
         if info is not None and 'kept' in info:
@@ -2793,7 +3011,8 @@ def inference_network_multi(subsets, y_samples, y_kon, y_prot, y_prot_mod, ks, n
                       dist_targets=None, herbach_threshold_sd=None, mixed=None, network_cost='ce',
                       ordinal_mid=None, ordinal_u=None, row_gates=None, max_bound=2.0,
                       bic_prune=None, debias=None,
-                      importance=False, edge_support=None, regulator_cap=None) -> list:
+                      importance=False, edge_support=None, regulator_cap=None, row_weights=None,
+                      row_groups=None, identifiability=False) -> list:
     """
     Joint network inference: interactions shared across samples, basal per sample.
     One independent fit per row subset in subsets (index arrays, None = all rows);
@@ -2848,12 +3067,17 @@ def inference_network_multi(subsets, y_samples, y_kon, y_prot, y_prot_mod, ks, n
         (one dict per subset), with lists inter_init / basal_init without fit: each subset on its rows.
     importance : no fit: the regulations of inter_init scored by importance_gene; the sixth element of each fit is then
         their importances, laid out as inter.
+    identifiability : no fit: local identifiability of the regulations of inter_init (identifiability_gene); the sixth
+        element of each fit is then dict(z, se (C, G, G) [condition, regulator, target], corr (C, G, G, G) [condition,
+        target, regulator, regulator], lam_min (C, G), flat (C, G, G) [condition, regulator, target]), C the
+        conditions (1 without).
     edge_support : bool (G, G) [regulator, target] or per sample (n_samples, G, G), or None: the only edges fitted (the
         others held at 0, whatever ref_network and hard_forcing_ref); per sample, the support of each condition fitted
         apart, the union over the samples otherwise.
     ordinal_u : (u1, u2) (N, G) or None: warped targets of the ordinal cost of the rows (main_loop_inference).
     row_gates : (N, G) or None: multiome, accessibility (gate) of each gene in the cell of each row: the targets are
         those of sigma (gated_targets) and the gates weigh the rows (main_loop_inference).
+    row_weights, row_groups : (N,) or None: weight and block of each row (ot_fit_pairs, main_loop_inference).
     """
     if ref_constraint_pct < 0:
         raise ValueError(f"ref_constraint_pct must be >= 0, got {ref_constraint_pct}")
@@ -2951,7 +3175,7 @@ def inference_network_multi(subsets, y_samples, y_kon, y_prot, y_prot_mod, ks, n
                    qut_level=qut_level, qut_n_perm=qut_n_perm, network_ridge=network_ridge,
                    network_relaxed=network_relaxed, mixed=mixed, network_cost=network_cost,
                    ordinal_mid=ordinal_mid, max_bound=max_bound, bic_prune=bic_prune,
-                   importance=importance, regulator_cap=regulator_cap)
+                   importance=importance, regulator_cap=regulator_cap, identifiability=identifiability)
     if (bic_prune is not None or importance) and mixed is not None:
         raise ValueError("bic_prune is not supported with mixed_effect_model_conditions")
 
@@ -3035,7 +3259,9 @@ def inference_network_multi(subsets, y_samples, y_kon, y_prot, y_prot_mod, ks, n
                 None if dist_targets is None else dist_term(dist_targets[2][rows], dist_targets[0][rows, g_tgt],
                                                             dist_targets[1][rows, g_tgt], dist_targets[3]),
                 thresh_prior, ordinal_rows(rows, g_tgt),
-                None if row_gates is None else np.ascontiguousarray(np.asarray(row_gates)[rows, g_tgt], dtype=float))
+                None if row_gates is None else np.ascontiguousarray(np.asarray(row_gates)[rows, g_tgt], dtype=float),
+                None if row_weights is None else np.ascontiguousarray(np.asarray(row_weights)[rows], dtype=float),
+                None if row_groups is None else np.ascontiguousarray(np.asarray(row_groups)[rows], dtype=float))
 
     # Targets outside every condition's genes (single gene set: outside it) are not fitted
     genes = [g for g in range(n_stimuli, G) if act_c is None or act_c[:, g].any()]
@@ -3105,6 +3331,21 @@ def inference_network_multi(subsets, y_samples, y_kon, y_prot, y_prot_mod, ks, n
         if bic_prune is not None:
             stats_k = [dict(res[5], target=g, condition=c) for (k_, g, c), res in zip(tasks, results)
                        if k_ == k and len(res) > 5 and res[5] is not None]
+        if identifiability:  # Fisher information of the regulations of each target
+            ident = dict(z=np.full((C, G, G), np.nan), se=np.full((C, G, G), np.nan),
+                         corr=np.full((C, G, G, G), np.nan), lam_min=np.full((C, G), np.nan),
+                         flat=np.full((C, G, G), np.nan))
+            for (k_, g, c), res in zip(tasks, results):
+                if k_ != k or len(res) <= 5 or res[5] is None:
+                    continue
+                info = res[5]['identifiability']
+                rows_c = range(C) if c is None else [c]
+                for i_c, cc in enumerate(rows_c):
+                    j_c = i_c if info['z'].shape[0] > 1 else 0
+                    ident['z'][cc, :, g], ident['se'][cc, :, g] = info['z'][j_c], info['se'][j_c]
+                    ident['corr'][cc, g], ident['flat'][cc, :, g] = info['corr'][j_c], info['flat'][j_c]
+                    ident['lam_min'][cc, g] = info['lam_min'][j_c]
+            stats_k = ident
         if importance:  # importances of the regulations, laid out as inter
             imp = np.zeros(shape)
             for (k_, g, c), res in zip(tasks, results):

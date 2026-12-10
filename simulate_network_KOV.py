@@ -28,6 +28,7 @@ KO_OV_Stim_simulate.txt format (see CardamomOT/tools/perturbations.py):
 import sys; sys.path += ['../']
 import re
 import numpy as np
+from CardamomOT.inference.integration import load_dispersions
 from CardamomOT import NetworkModel as NetworkModel_beta, load_simul_parameters
 from CardamomOT.inputs import input_dir
 from CardamomOT.run_options import parse_step_options, settings, configure, configure_simulation
@@ -122,6 +123,7 @@ def main(argv):
                   f"to {n_stimuli_inter} based on the loaded network")
             model.n_stimuli = n_stimuli_inter
         model.a = np.load(os.path.join(p, 'cardamomOT', 'mixture_parameters.npy'))
+        model.c_levels = load_dispersions(os.path.join(p, 'cardamomOT'))  # rates per level (dispersion per mode), if any
         model.times_data = np.load(os.path.join(p, 'cardamomOT', 'data_times.npy'))
         model.kon_beta = np.load(os.path.join(p, 'cardamomOT', 'data_kon_beta.npy'))
         model.rna = np.load(os.path.join(p, 'cardamomOT', 'data_rna.npy'))

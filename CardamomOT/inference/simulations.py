@@ -36,6 +36,7 @@ inference; spec: its families (model_learning_grn), None = logistic. The chromat
 sigma_c of sigma.py (chrom_open_pair; spec_c of the ChromatinModel, model_learning_chrom), None = logistic.
 """
 import heapq
+import math
 from typing import Any
 import numpy as np
 from numba import njit
@@ -115,15 +116,48 @@ class ChannelClock:
         return t, ch, u, e2
 
 
-def channel_bounds(G, ns, ks=None, chrom=None):
+def channel_bounds(G, ns, ks=None, chrom=None, delta=None):
     """Constant bounds of the channels: genes 0..G-1 (highest mode of ks, kon being at most k_high; 0 for the
-    stimuli), then the chromatin alleles and regions (channel G + a R + r, bound of the region)."""
+    stimuli; with delta, the highest burst frequency kon e^{delta (1 - sigma)}, burst_bound), then the chromatin alleles
+    and regions (channel G + a R + r, bound of the region)."""
     b = np.zeros(G + (0 if chrom is None else chrom.n_alleles * chrom.R))
     if ks is not None:
-        b[ns:G] = np.max(np.asarray(ks, dtype=np.float64)[ns:G], axis=1)
+        ks = np.asarray(ks, dtype=np.float64)
+        b[ns:G] = np.max(ks[ns:G], axis=1) if delta is None else \
+            burst_bound(ks[ns:G, 0], np.max(ks[ns:G], axis=1), np.asarray(delta, dtype=np.float64)[ns:G])
     if chrom is not None:
         b[G:] = np.tile(chrom.region_bound, chrom.n_alleles)
     return b
+
+
+def burst_bound(k_lo, k_hi, delta):
+    """Highest burst frequency (k_lo + (k_hi - k_lo) sigma) e^{delta (1 - sigma)} over sigma in [0, 1] (log-concave:
+    sigma* = 1 / delta - k_lo / (k_hi - k_lo), clipped), slightly enlarged against rounding; k_hi where delta <= 0."""
+    span = k_hi - k_lo
+    pos = (delta > 0) & (span > 0)
+    sig = np.ones_like(k_hi)
+    sig[pos] = np.clip(1.0 / delta[pos] - k_lo[pos] / span[pos], 0.0, 1.0)
+    return np.where(pos, np.maximum((k_lo + span * sig) * np.exp(delta * (1.0 - sig)), k_hi) * (1.0 + 1e-9), k_hi)
+
+
+def burst_factors(ks, delta):
+    """(k_lo, 1 / (k_hi - k_lo) (0 without span), delta) of the burst factor f = e^{delta (1 - sigma)} of each gene, sigma
+    read from kon (burst_factor); None without delta."""
+    if delta is None:
+        return None
+    ks = np.asarray(ks, dtype=np.float64)
+    k_lo, span = ks[:, 0], np.max(ks, axis=1) - ks[:, 0]
+    inv = np.where(span > 1e-12 * np.maximum(np.max(ks, axis=1), 1e-300), 1.0 / np.maximum(span, 1e-300), 0.0)
+    return k_lo, inv, np.where(inv > 0, np.asarray(delta, dtype=np.float64), 0.0)
+
+
+def burst_factor(bf, i, kon):
+    """Burst factor f of gene i at its kon (dispersion per mode: bursts f times more frequent and f times smaller than
+    in the high mode), from the sigma of kon itself; 1 without (bf None)."""
+    if bf is None or bf[2][i] == 0.0:
+        return 1.0
+    sig = min(max((kon - bf[0][i]) * bf[1][i], 0.0), 1.0)
+    return math.exp(bf[2][i] * (1.0 - sig))
 
 
 def _edge_consts(inter, spec):
@@ -454,16 +488,18 @@ class BurstyPDMP:
         # Chromatin (ChromatinModel or None): one channel per allele and region
         self.chrom = chrom if (chrom is not None and chrom.R > 0) else None
 
-    def simulation(self, d1, ks, c, timepoints, scale, ns=1, verb=False):
+    def simulation(self, d1, ks, c, timepoints, scale, ns=1, verb=False, delta=None):
         """
         Exact simulation of the network in the bursty PDMP case: proteins (n_t, G-1) of the dimensions 1..G-1 at the
-        time points. ks (G, n_modes) burst rates, c / scale the inverse mean burst sizes.
+        time points. ks (G, n_modes) burst rates, c / scale the inverse mean burst sizes; delta (G,) (dispersion per
+        mode): bursts f = e^{delta (1 - sigma)} times more frequent and smaller at sigma (burst_factor), None: f = 1.
         """
         G = self.P.shape[0]
         ch = self.chrom
         ks = np.ascontiguousarray(ks, dtype=np.float64)
         r_burst = np.asarray(c, dtype=np.float64) / scale
-        clock = ChannelClock(channel_bounds(G, ns, ks, ch), stream_seed())
+        bf = burst_factors(ks, delta)
+        clock = ChannelClock(channel_bounds(G, ns, ks, ch, delta), stream_seed())
         bounds = clock.bounds
         cbar = np.ones(G) if ch is None else ch.gate()
         P, T = self.P.copy(), 0.0
@@ -476,9 +512,11 @@ class BurstyPDMP:
                 T = tj
                 n_prop += 1
                 if i < G:
-                    if u * bounds[i] < kon_one(P, ks, self.inter, self.basal, i, cbar[i], self.spec, self.c1, self.c2,
-                                               self.ptr, self.idx):
-                        P[i] += e / r_burst[i]
+                    kon = kon_one(P, ks, self.inter, self.basal, i, cbar[i], self.spec, self.c1, self.c2, self.ptr,
+                                  self.idx)
+                    f = 1.0 if bf is None else burst_factor(bf, i, kon)
+                    if u * bounds[i] < kon * f:
+                        P[i] += e / (r_burst[i] * f)
                         n_jump += 1
                 elif ch.channel_jump(i - G, P, u):
                     cbar = ch.gate()
@@ -568,7 +606,7 @@ def simulate_next_prot_pdmp(d, a, c, basal, inter, t, scale, **kwargs) -> Simula
             if p0 is not None:
                 network.P[1:ns] = p0[1:ns]  # stim2..stimN from p0
             network.P[0] = 1  # stim1 always active
-        p = network.simulation(d, a, c, t, scale, ns=ns, verb=verb)
+        p = network.simulation(d, a, c, t, scale, ns=ns, verb=verb, delta=kwargs.get('delta'))
         if network.chrom is not None:
             return Simulation(t, p, c=network.c_rec, c_alleles=network.c_alleles_rec)
         return Simulation(t, p)
@@ -613,7 +651,7 @@ class BurstyPDMPmRNA:
     (ChannelClock).
     """
     def __init__(self, ks, c_nb, d0, d1, basal, inter, scale=1.0, ns=1, chrom=None, dilution=None, spec=None,
-                 mrna_dilution=False, growth=None) -> None:
+                 mrna_dilution=False, growth=None, delta=None) -> None:
         G = basal.shape[0]
         self.ks = np.ascontiguousarray(ks, dtype=np.float64)
         self.c_nb = np.asarray(c_nb, dtype=np.float64)
@@ -637,13 +675,15 @@ class BurstyPDMPmRNA:
         self.P = np.zeros(G)
         self.chrom = chrom if (chrom is not None and chrom.R > 0) else None
         self.c1, self.c2, self.ptr, self.idx = _edge_consts(self.inter, spec)
+        self.delta = delta  # dispersion per mode (burst_factor), None: shared rate
 
     def simulation(self, timepoints, verb=False):
         """Exact simulation; records (M, P) of the dimensions 1..G-1 and the chromatin at the time points."""
         ns = self.ns
         ch = self.chrom
         G = self.P.shape[0]
-        clock = ChannelClock(channel_bounds(G, ns, self.ks, ch), stream_seed())
+        bf = burst_factors(self.ks, self.delta)
+        clock = ChannelClock(channel_bounds(G, ns, self.ks, ch, self.delta), stream_seed())
         bounds = clock.bounds
         cbar = np.ones(G) if ch is None else ch.gate()
         M, P, T = self.M.copy(), self.P.copy(), 0.0
@@ -656,9 +696,11 @@ class BurstyPDMPmRNA:
                 T = tj
                 n_prop += 1
                 if i < G:
-                    if u * bounds[i] < kon_one(P, self.ks, self.inter, self.basal, i, cbar[i], self.spec,
-                                               self.c1, self.c2, self.ptr, self.idx):
-                        M[i] += e / self.c_nb[i]
+                    kon = kon_one(P, self.ks, self.inter, self.basal, i, cbar[i], self.spec, self.c1, self.c2,
+                                  self.ptr, self.idx)
+                    f = 1.0 if bf is None else burst_factor(bf, i, kon)
+                    if u * bounds[i] < kon * f:
+                        M[i] += e / (self.c_nb[i] * f)
                         n_jump += 1
                 elif ch.channel_jump(i - G, P, u):
                     cbar = ch.gate()
@@ -685,7 +727,7 @@ def simulate_next_mrna_pdmp(d0, d1, ks, c_nb, basal, inter, t, scale, **kwargs) 
     kwargs: P0, M0 (G,) initial states; ns; stim_vals (ns,) stimulus values (authoritative over P0);
     chrom (ChromatinModel, updated in place); dilution (G,) birth rates added to the protein decay (and to the mRNA
     decay with mrna_dilution); growth (G,) synthesis factor of the proteins (s1 x g); spec (families of sigma,
-    None = logistic); verb.
+    None = logistic); delta (G,) dispersion per mode (burst_factor), None: shared rate; verb.
     Returns Simulation with p and m (dimensions 1..G-1 at the time points) and the chromatin if any.
     """
     p0, m0 = kwargs.get('P0'), kwargs.get('M0')
@@ -696,7 +738,8 @@ def simulate_next_mrna_pdmp(d0, d1, ks, c_nb, basal, inter, t, scale, **kwargs) 
         raise ValueError('Time points must appear in increasing order')
     network = BurstyPDMPmRNA(ks, c_nb, d0, d1, basal, inter, scale=scale, ns=ns, chrom=kwargs.get('chrom'),
                              dilution=kwargs.get('dilution'), spec=kwargs.get('spec'),
-                             mrna_dilution=kwargs.get('mrna_dilution', False), growth=kwargs.get('growth'))
+                             mrna_dilution=kwargs.get('mrna_dilution', False), growth=kwargs.get('growth'),
+                             delta=kwargs.get('delta'))
     if p0 is not None:
         network.P[ns:] = p0[ns:]
     if m0 is not None:

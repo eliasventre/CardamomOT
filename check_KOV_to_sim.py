@@ -32,7 +32,7 @@ from CardamomOT.run_options import parse_step_options, settings, configure
 import anndata as ad
 from CardamomOT import NetworkModel
 from CardamomOT.inputs import input_dir
-from CardamomOT.inference.integration import nb_cell_parameters
+from CardamomOT.inference.integration import nb_cell_parameters, load_dispersions, dispersion_factor
 from CardamomOT.inference.depth_model import nb_numpy_params
 from CardamomOT.inference.depth import simulation_depth
 from CardamomOT.inference.seeding import common_uniforms, common_nb
@@ -131,6 +131,7 @@ def main(argv):
     # Load model parameters
     try:
         mixture_parameters = np.load(os.path.join(p, 'cardamomOT', 'mixture_parameters.npy'))
+        c_levels = load_dispersions(os.path.join(p, 'cardamomOT'))  # rates per level (dispersion per mode), if any
         samples_path = os.path.join(p, 'cardamomOT', 'data_samples.npy')
         samples_traj = np.load(samples_path).astype(int) if os.path.exists(samples_path) else None
         times_simulation = np.load(os.path.join(p, 'cardamomOT', 'simulation_times.npy'))
@@ -201,7 +202,8 @@ def main(argv):
         data_sim[0, :] = times_simulation[:]
 
         # Negative binomial noise, same uniforms as the WT draws (check_sim_to_data): common random numbers
-        n_nb, p_nb = nb_numpy_params(k1_sim * vect_kon_sim, c_sim, s_sim, model.depth_model)
+        f = dispersion_factor(mixture_parameters, vect_kon_sim, c_levels)  # rate c(sigma) / c_high (1: shared)
+        n_nb, p_nb = nb_numpy_params(k1_sim * vect_kon_sim * f, c_sim * f, s_sim, model.depth_model)
         u = common_uniforms(model._simulation_seed(), n_nb[:, ns:].shape, 14)
         data_sim[1:, :] = common_nb(n_nb[:, ns:], p_nb[:, ns:], u).T
         # Explicit mRNA simulation (simulation_mrnas_direct): its counts, at the reference depth, as the WT
